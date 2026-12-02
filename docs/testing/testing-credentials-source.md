@@ -1,0 +1,6 @@
+| Source ID | Where                                          | mSecure record                             | Credential                                                           |
+|-----------|------------------------------------------------|--------------------------------------------|----------------------------------------------------------------------|
+| 1         | **Local**, at `WorkOS test Client ID:`         | **WorkOS - UAD 3.6**                       | `WORKOS_CLIENT_ID`                                                   |
+| 2         | **Local**, at `WorkOS test API key (hidden):`  | **WorkOS - UAD 3.6**                       | `WORKOS_API_KEY`                                                     |
+| 3         | **Test browser**, at sign-in                   | **WorkOS Dynamic-Ontology Email Personas** | `developer@dynamicontology.com` and that persona’s password          |
+| 4         | **Test browser**, if verification is requested | PrivateEmail inbox                         | The newest verification code sent to `developer@dynamicontology.com` |

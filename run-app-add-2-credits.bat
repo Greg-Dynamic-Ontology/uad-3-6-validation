@@ -1,0 +1,1 @@
+.venv\Scripts\python.exe -B utilities\customer-validation\add_development_test_credit.py --quantity 2 --apply

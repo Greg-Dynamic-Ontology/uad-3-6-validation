@@ -1,4 +1,8 @@
+import logging
 import os
+import re
+import traceback
+from urllib.parse import quote
 from pathlib import Path
 from uuid import uuid4
 
@@ -271,6 +275,32 @@ def complete_account_setup(
     return _user_account_response(account)
 
 
+
+def _callback_error_details(error: Exception, secrets: list[str]) -> str:
+    """Report the exception and locations without source lines or local values."""
+    locations = "\n".join(
+        f"  {frame.filename}:{frame.lineno} in {frame.name}"
+        for frame in traceback.extract_tb(error.__traceback__)
+    )
+    details = f"{type(error).__name__}: {error}\n{locations}"
+    for secret in sorted(set(secrets), key=len, reverse=True):
+        if secret:
+            details = details.replace(secret, "[REDACTED]")
+            details = details.replace(quote(secret, safe=""), "[REDACTED]")
+    details = re.sub(r"sk_(?:test|live)_[A-Za-z0-9_-]+", "[REDACTED]", details)
+    details = re.sub(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "[REDACTED]", details)
+    details = re.sub(
+        r"(?i)(bearer\s+)[^\s,\"']+",
+        r"\1[REDACTED]", details,
+    )
+    details = re.sub(
+        r"(?i)((?:access_token|refresh_token|api_key|cookie_password|code)"
+        r"[\"']?\s*[:=]\s*[\"']?)[^\s&,}\"']+",
+        r"\1[REDACTED]", details,
+    )
+    return details
+
+
 @app.get("/auth/callback")
 def workos_authentication_callback(
     code: str | None = None,
@@ -295,23 +325,35 @@ def workos_authentication_callback(
             },
         )
 
-    workos = WorkOSClient(
-        api_key=api_key,
-        client_id=client_id,
-    )
-
+    diagnostic_secrets = [api_key, cookie_password, code]
+    stage = "create WorkOS client"
     try:
+        workos = WorkOSClient(
+            api_key=api_key,
+            client_id=client_id,
+        )
+        stage = "exchange authorization code"
         authentication = workos.user_management.authenticate_with_code(
             code=code,
         )
+        diagnostic_secrets.extend(
+            value for value in (
+                getattr(authentication, "access_token", None),
+                getattr(authentication, "refresh_token", None),
+            ) if isinstance(value, str)
+        )
+        stage = "convert authenticated user"
         user = authentication.user.to_dict()
+        stage = "convert impersonator"
         impersonator = (
             authentication.impersonator.to_dict()
             if authentication.impersonator is not None
             else None
         )
+        stage = "load session sealing helper"
         from workos.session import seal_session_from_auth_response
 
+        stage = "seal session cookie"
         sealed_session = seal_session_from_auth_response(
             access_token=authentication.access_token,
             refresh_token=authentication.refresh_token,
@@ -319,13 +361,21 @@ def workos_authentication_callback(
             impersonator=impersonator,
             cookie_password=cookie_password,
         )
-    except Exception:
+    except Exception as error:
+        diagnostic_id = uuid4().hex
+        logging.getLogger("uvicorn.error").error(
+            "WorkOS callback failed diagnostic_id=%s stage=%s\n%s",
+            diagnostic_id,
+            stage,
+            _callback_error_details(error, diagnostic_secrets),
+        )
         return JSONResponse(
             status_code=401,
             content={
                 "detail": (
                     "The WorkOS authentication result could not be validated."
-                )
+                ),
+                "diagnostic_id": diagnostic_id
             },
         )
 

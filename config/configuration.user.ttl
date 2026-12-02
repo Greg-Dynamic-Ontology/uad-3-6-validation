@@ -6,7 +6,19 @@
     rdf:type cfg:ApplicationConfiguration ;
     rdfs:label "UAD 3.6 user configuration" ;
     cfg:usesExperience cfg:UserExperience ;
-    cfg:usesPipeline cfg:UadValidationPipeline .
+    cfg:usesPipeline cfg:UadValidationPipeline ;
+    cfg:hasSourceWorkbooks cfg:SourceWorkbooks ;
+    cfg:activeComplianceSource cfg:FannieMaeComplianceRulesWorkbook .
+
+cfg:SourceWorkbooks
+    rdf:type cfg:GovernedSourceWorkbookCollection ;
+    rdfs:label "Governed source workbooks" ;
+    cfg:containsWorkbook cfg:FannieMaeComplianceRulesWorkbook .
+
+cfg:FannieMaeComplianceRulesWorkbook
+    rdfs:label "Fannie Mae Appendix H-1 UAD Compliance Rules - URAR v1.5" ;
+    cfg:sourceFileLocation "../specs/fannie-mae/Appendix H-1 UAD Compliance Rules - URAR v1.5.xlsm" ;
+    cfg:ruleDataSheetName "UAD Compliance Rules v1.5" .
 
 cfg:UserExperience
     rdf:type cfg:UserExperienceProfile ;

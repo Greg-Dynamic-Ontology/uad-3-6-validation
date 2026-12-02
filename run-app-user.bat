@@ -1,7 +1,6 @@
 @echo off
 setlocal
 
-REM Change to the directory containing this batch file
 cd /d "%~dp0"
 
 echo ====================================================
@@ -9,26 +8,27 @@ echo UAD 3.6 Validation - User Experience
 echo ====================================================
 echo.
 
-copy /Y "config\configuration.user.ttl" "config\configuration.ttl" >nul
+if not exist ".venv\Scripts\python.exe" (
+    echo ERROR: Project virtual environment was not found.
+    pause
+    exit /b 1
+)
 
-REM Activate the virtual environment if present
-if exist ".venv\Scripts\activate.bat" (
-    call ".venv\Scripts\activate.bat"
-) else (
-    echo WARNING: .venv not found. Using system Python.
-    echo.
+copy /Y "config\configuration.user.ttl" "config\configuration.ttl" >nul
+if errorlevel 1 (
+    echo ERROR: Could not select the User configuration.
+    pause
+    exit /b 1
 )
 
 echo Using User configuration.
-echo.
-echo Starting FastAPI application...
-echo.
 echo Open your browser to:
-echo     http://127.0.0.1:8000/
+echo     http://localhost:4000/login
 echo.
 
-python -m uvicorn app.main:app --reload
+".venv\Scripts\python.exe" -B "utilities\customer-validation\run_server.py"
 
 echo.
 echo Server stopped.
 pause
+endlocal

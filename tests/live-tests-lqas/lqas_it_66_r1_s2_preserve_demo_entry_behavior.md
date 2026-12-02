@@ -1,4 +1,4 @@
-# Live QA Script — IT-64R1S2
+# Live QA Script — IT-66R1S2
 
 ## Scenario
 
@@ -35,7 +35,7 @@ Keep credentials, authentication codes, and session-cookie values out of test ev
 
    `C:\Users\grego\projects\uad-3-6-validation\specs\fannie-mae\Appendix D-1 SF1_Appraisal\SF1_Appraisal_v1.4.xml`
 
-4. Use a fresh private or Incognito browser session. Close older private windows first. Do not sign in or reuse the authenticated IT-64R1S1 browser session.
+4. Use a fresh private or Incognito browser session. Close older private windows first. Do not sign in or reuse the authenticated IT-66R1S1 browser session.
 5. No customer-account provisioning or preexisting customer database is required for this anonymous scenario. If a customer store does exist, it must remain unchanged by the Demo test.
 6. Open HTTP addresses, not local HTML files. Use an otherwise idle dedicated test server for the companion's storage comparisons.
 

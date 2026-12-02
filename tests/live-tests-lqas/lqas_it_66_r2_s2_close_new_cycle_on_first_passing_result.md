@@ -1,4 +1,4 @@
-# Live QA Script — IT-64R2S2
+# Live QA Script — IT-66R2S2
 
 Scenario: **Close a new cycle when the first actionable result passes.**
 

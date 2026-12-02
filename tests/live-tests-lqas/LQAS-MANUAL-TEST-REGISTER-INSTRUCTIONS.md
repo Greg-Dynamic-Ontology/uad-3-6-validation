@@ -1,81 +1,58 @@
-# LQAS manual-test register
+# LQAS manual-test register instructions
 
-Use this file to record completed and blocked **manual Live QA Script executions**. It is an execution register; listing a script does not certify that its scenario passed. No manual execution dates or outcomes have been inferred from chat messages or pytest results.
+Use `LQAS-MANUAL-TEST-REGISTER.xlsx` in this folder to record your manual acceptance-test runs.
 
-Keep this register at:
+## Record a test run
 
-`C:\Users\grego\projects\uad-3-6-validation\tests\live-tests-lqas\LQAS-MANUAL-TEST-REGISTER.md`
+1. Find the script filename in column A, headed **LQAS**.
+2. Open that script and follow its steps.
+3. In that script's row, use the next empty **Date / Result** pair, working from left to right.
+4. Enter the run date in **Date**, preferably as `YYYY-MM-DD`, and the observed outcome in **Result** using the definitions below.
+5. For another run, use the next empty pair in the same row. Keep previous dates and results.
 
-## How to record a manual test
+The workbook has ten **Test Event** groups: B/C, D/E, F/G, H/I, J/K, L/M, N/O, P/Q, R/S, and T/U. Each group contains a Date column followed by a Result column. If all ten groups are used, add another Date / Result pair to the right using the same layout.
 
-1. Choose the scenario's LQAS below and follow its prerequisites and steps.
-2. Give the execution a unique ID, for example `LQAS-YYYYMMDD-001`.
-3. Add a row to **Execution history**, including local date/time, tester, application commit/build, result, and evidence. Use America/Denver time; include MST or MDT when recording a time.
-4. Record the environment and relevant nonsecret account, fixture, and coverage details in **Execution details** using the same execution ID.
-5. Update **Latest recorded execution** for that scenario. Retain earlier history, including failed and blocked attempts. A rerun gets a new row and ID.
+Leave both cells blank until a run has an outcome to record. Listing a script does not mean it passed. Do not copy a pytest outcome into the register as a manual acceptance result.
 
 | Result | Meaning |
 | --- | --- |
-| GREEN | All required manual steps and expected evidence passed. |
-| RED | Executed behavior or evidence failed a scenario requirement. |
-| BLOCKED | A prerequisite prevented completing the scenario; record the specific blocker. |
-| INCOMPLETE | Execution started but stopped before all required checks were completed. |
-| Not recorded | This register has no recorded manual execution for the scenario. |
+| GREEN | All required manual steps and expected observations passed. |
+| RED | Observed behavior or evidence failed a scenario requirement. |
+| BLOCKED | A missing prerequisite prevented completing the test. |
+| INCOMPLETE | The test started but stopped before all required checks were completed. |
+| Blank | No manual execution outcome has been recorded in this Test Event pair. |
 
-Record supporting pytest results separately in the notes if useful. A pytest pass by itself is not a completed manual execution. GREEN applies to the recorded application version, environment, fixtures, and evaluated coverage.
+For RED, BLOCKED, or INCOMPLETE, keep the failed or stopping step and relevant evidence with your test notes. The workbook does not have separate fields for execution IDs, tester names, build numbers, execution details, or evidence. Do not look for separate Execution history or Latest recorded execution tables.
 
-## Script manifest
+## Registered scripts
 
-The filenames below match the actual LQAS files currently in the destination folder. Keep these links and the manifest synchronized as scripts are added or renamed.
+The links below are relative to this instructions file. Each filename matches the corresponding entry in column A of the updated workbook.
 
-| Scenario | Manual test | LQAS file |
+| Scenario | Manual test | Script |
 | --- | --- | --- |
-| IT-64R1S1 | Reach the account validation page after successful sign-in | [lqas_it_64_r1_s1_reach_account_validation_after_sign_in.md](C:/Users/grego/projects/uad-3-6-validation/tests/live-tests-lqas/lqas_it_64_r1_s1_reach_account_validation_after_sign_in.md) |
-| IT-64R1S2 | Preserve Demo entry behavior for a Demo visitor | [lqas_it_64_r1_s2_preserve_demo_entry_behavior.md](C:/Users/grego/projects/uad-3-6-validation/tests/live-tests-lqas/lqas_it_64_r1_s2_preserve_demo_entry_behavior.md) |
-| IT-64R1S3 | Require sign-in before creating an account-owned cycle | [lqas_it_64_r1_s3_require_sign_in_before_account_cycle.md](C:/Users/grego/projects/uad-3-6-validation/tests/live-tests-lqas/lqas_it_64_r1_s3_require_sign_in_before_account_cycle.md) |
-| IT-64R1S4 | Reject a cycle request without account authorization | [lqas_it_64_r1_s4_reject_cycle_without_account_authorization.md](C:/Users/grego/projects/uad-3-6-validation/tests/live-tests-lqas/lqas_it_64_r1_s4_reject_cycle_without_account_authorization.md) |
-| IT-64R2S1 | Submit a report and inspect its first actionable result through the browser | [lqas_it_64_r2_s1_submit_report_and_inspect_first_actionable_result.md](C:/Users/grego/projects/uad-3-6-validation/tests/live-tests-lqas/lqas_it_64_r2_s1_submit_report_and_inspect_first_actionable_result.md) |
-| IT-64R2S2 | Close a new cycle when the first actionable result passes | [lqas_it_64_r2_s2_close_new_cycle_on_first_passing_result.md](C:/Users/grego/projects/uad-3-6-validation/tests/live-tests-lqas/lqas_it_64_r2_s2_close_new_cycle_on_first_passing_result.md) |
+| IT-66R1S1 | Reach the account validation page after successful sign-in | [lqas_it_66_r1_s1_reach_account_validation_after_sign_in.md](lqas_it_66_r1_s1_reach_account_validation_after_sign_in.md) |
+| IT-66R1S2 | Preserve Demo entry behavior for a Demo visitor | [lqas_it_66_r1_s2_preserve_demo_entry_behavior.md](lqas_it_66_r1_s2_preserve_demo_entry_behavior.md) |
+| IT-66R1S3 | Require sign-in before creating an account-owned cycle | [lqas_it_66_r1_s3_require_sign_in_before_account_cycle.md](lqas_it_66_r1_s3_require_sign_in_before_account_cycle.md) |
+| IT-66R1S4 | Reject a cycle request without account authorization | [lqas_it_66_r1_s4_reject_cycle_without_account_authorization.md](lqas_it_66_r1_s4_reject_cycle_without_account_authorization.md) |
+| IT-66BR2S1 | Submit a report and inspect its first actionable result through the browser | [lqas_it_66_r2_s1_submit_report_and_inspect_first_actionable_result.md](lqas_it_66_r2_s1_submit_report_and_inspect_first_actionable_result.md) |
+| IT-66R2S2 | Close a new cycle when the first actionable result passes | [lqas_it_66_r2_s2_close_new_cycle_on_first_passing_result.md](lqas_it_66_r2_s2_close_new_cycle_on_first_passing_result.md) |
+| IT-75R1S1 | Open the signed-out return page without authentication | [lqas_it_75_r1_s1_open_signed_out_return_page_without_authentication.md](lqas_it_75_r1_s1_open_signed_out_return_page_without_authentication.md) |
+| IT-75R1S2 | Configure the WorkOS sign-out destination | [lqas_it_75_r1_s2_configure_workos_sign_out_destination.md](lqas_it_75_r1_s2_configure_workos_sign_out_destination.md) |
 
-## Latest recorded execution
+The feature identifies the submission scenario as **IT-66BR2S1**; its existing script filename uses `it_66_r2_s1`. These identify the same scenario and occupy one register row.
 
-Update a row only after adding its execution-history entry. Use the latest execution outcome even when an earlier run was GREEN.
+## Filename reconciliation
 
-| Scenario | Latest execution ID | Executed date/time | Tester | Commit/build | Result |
-| --- | --- | --- | --- | --- | --- |
-| IT-64R1S1 | — | — | — | — | Not recorded |
-| IT-64R1S2 | — | — | — | — | Not recorded |
-| IT-64R1S3 | — | — | — | — | Not recorded |
-| IT-64R1S4 | — | — | — | — | Not recorded |
-| IT-64R2S1 | — | — | — | — | Not recorded |
-| IT-64R2S2 | — | — | — | — | Not recorded |
+The five older scripts for R1S1, R1S2, R1S3, R1S4, and R2S2 have been renamed from `lqas_it_64_...` to `lqas_it_66_...`, with their scenario labels corrected to IT-66.
 
-## Execution history
+The newer IT-66BR2S1 script is the active submission script. The superseded IT-64R2S1 script is retained in `archive/lqas_it_64_r2_s1_submit_report_and_inspect_first_actionable_result.md` for reference and is not a separate active register entry.
 
-Append one row per scenario execution. Copy the blank row as needed. For a manual test session containing several scenarios, give each scenario its own execution ID and outcome.
+Existing fixture paths and utility names containing `it_64` are not scenario labels. They are unchanged unless their actual files have also been renamed. Filename reconciliation does not establish that a script has passed.
 
-| Execution ID | Scenario | Local date/time | Tester | Commit/build | Environment / base URL | Result | Evidence / issue reference | Notes / next action |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| | | | | | | | | |
+## Maintain the register
 
-## Execution details
-
-Use these details to make the evidence reproducible. Put a dash in a field that does not apply. Use an account ID or test-user email, never a password or token.
-
-| Execution ID | Browser/version | Operating mode | Test user / account ID | Fixture filename and SHA-256 | Schema / constraint-set version or digest | Created cycle / submission / run IDs | Supporting pytest result, if run |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| | | | | | | | |
-
-## Evidence notes
-
-For additional detail, copy this entry for each execution that needs it:
-
-### Execution ID: __________
-
-- **Scenario:**
-- **Expected result:**
-- **Observed result and failed/blocked step, if any:**
-- **Screenshot, terminal output, saved result, or issue reference:**
-- **Prerequisite resolution or follow-up:**
-
-Keep credentials, API keys, verification codes, usable session cookies, and callback query strings out of this register and its evidence. Submission tests may create durable test cycles and consume development credits; record the created identities instead of treating them as unexplained changes on a later run.
+- Add a new script on its own row, with all Date / Result cells initially blank.
+- When a script is renamed, update its column A entry and this script list together.
+- Keep one row per active script; do not add a second row for a superseded version.
+- Keep earlier recorded outcomes when adding a rerun.
+- Keep dates and results blank for scripts that have no recorded manual execution.

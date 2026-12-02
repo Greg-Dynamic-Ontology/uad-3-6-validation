@@ -1,0 +1,1 @@
+start "" "https://dashboard.workos.com/"

@@ -1,0 +1,463 @@
+# planning model v.0.1
+INPUTS
+    PROJECT_ROOT:
+        Explicitly identified UAD project root (the common trunk)
+        Resolve all project-relative file paths from this root,
+        not from the working directory or another file's location
+
+    SOURCE_ROOT = PROJECT_ROOT / specs
+    TEST_FILE_ROOT = PROJECT_ROOT / test-files
+
+    XML_ROOTS:
+        SOURCE_ROOT / fannie-mae
+        SOURCE_ROOT / freddie-mac
+        SOURCE_ROOT / gse
+
+    GENERATED_XML_ROOTS:
+        TEST_FILE_ROOT / fannie-mae
+        TEST_FILE_ROOT / freddie-mac
+        TEST_FILE_ROOT / gse
+
+    DATA_INVENTORY:
+        A pre-prepared inventory of individual occurrences for each XML file
+        Each entry identifies exactly one occurrence by:
+            source XML identity (project-relative path and content hash)
+            canonical occurrence-specific XPath in that original XML
+            namespace bindings required to interpret the XPath
+        Record inventory version and linked data-point definition separately
+        Normalize namespace prefixes consistently for identity comparison
+        Distinguish repeated siblings with occurrence-specific predicates
+        Do not use an element name or a multi-match XPath as an entry identity
+        Every occurrence within the agreed inventory scope gets its own entry
+        [UNDECIDED: business data only versus all elements/attributes/containers]
+
+    CONSTRAINT_KG:
+        Authoritative owner of versioned constraints, dependency
+        classifications, and reusable combined-omission case definitions
+
+        Each constraint records:
+            stable constraint ID and source/version evidence
+            classification: INDEPENDENT, COUPLED, or NOT_YET_CLASSIFIED
+            review status and classification revision
+            involved data-point definitions, including conditional triggers
+            occurrence scope and applicability conditions
+            zero or more coupling types:
+                ALTERNATIVE_REPRESENTATIONS
+                GROUP_COMPLETENESS
+                MUTUAL_EXCLUSION
+                ARITHMETIC_RECONCILIATION
+                COUNT_RECONCILIATION
+                CROSS_OCCURRENCE_CONSISTENCY
+                CONDITIONAL_DEPENDENCY
+
+        Each reusable combined-omission case definition records:
+            stable definition ID and revision
+            linked constraint IDs
+            roles of the data points to omit
+            rules for binding roles to concrete inventory occurrences
+            source prerequisites and applicability conditions
+            selection rationale and review status
+            references to expected-report definitions, where available
+
+        Coupled constraints are exceptions requiring KG-generated combined tests
+        No additional hand-written tests are required for those case definitions
+        Multiple coupling types may apply to one constraint
+        Unclassified does not mean independent
+        The planner queries the KG; it does not maintain a competing list
+        Classification and case-definition authoring/review are separate
+        from planning and execution
+
+    DEPENDENCY_VIEW_DEFINITION:
+        Versioned projection of constraint dependencies, not the whole KG
+        Nodes are concrete inventory entries: source XML identity plus XPath
+        Edges connect distinct occurrences bound together by a constraint
+        A common element name, shared definition, or similar XPath alone
+        does not establish a dependency
+        Include conditional triggers and cross-occurrence dependencies
+        Use a simple undirected graph: no self-loops or parallel edges
+        Preserve all originating constraint IDs on each edge
+        Retain each constraint's full participant set in the KG
+        Include isolated nodes; do not create nodes only from edges
+        Exclude administrative, provenance, and common-specification links
+        Record node identity, scope, inclusion rules, and projection revision
+        Keep reusable KG definitions separate from their occurrence bindings
+        Measure each source XML separately; do not merge same-name nodes
+        across files or infer cross-file dependencies
+
+    VALIDATION_STAGE_POLICY:
+        The governed XML schema must pass before data validation starts
+        Parsing success or finding VALUATION_ANALYSIS is not schema success
+        The schema assessment must apply to the exact submitted XML bytes
+        Record schema identity/version/hash and submitted XML hash
+        No downstream data-constraint evaluation without explicit schema PASS
+
+    EXPECTED_REPORT_DEFINITIONS:
+        Expected validation findings for each omission case
+        [How these expectations are prepared remains undecided]
+
+    VALIDATOR:
+        The UAD validation service being tested
+
+    REQUEST_SCHEDULE:
+        Configurable spacing between requests
+        Configurable maximum number of requests in progress
+
+    RESULTS_GRAPH:
+        Persistent relationships, execution history, and comparison results
+
+
+PROCEDURE PREPARE_CAMPAIGN
+
+    Find all test XML files beneath XML_ROOTS
+
+    Record the campaign identity and validator version/configuration
+    Pin a queryable CONSTRAINT_KG revision for this campaign
+    Record the query/selection criteria and retrieved definition revisions
+    If the KG or pinned revision is unavailable:
+        Record a preparation failure and stop planning
+        Do not silently run an individual-only campaign as complete coverage
+
+    Query CONSTRAINT_KG for classifications and reviewed case definitions
+    Record unclassified constraints, pending reviews, and coupled constraints
+    without reviewed case definitions as unresolved coverage work
+
+    FOR EACH source XML file:
+
+        Determine source_relative_path relative to SOURCE_ROOT
+        Read original XML from SOURCE_ROOT / source_relative_path
+        Leave all originals under specs/ unchanged
+        Do not create an additional preservation copy
+
+        Determine the corresponding generated directory:
+            TEST_FILE_ROOT / parent_directory(source_relative_path)
+        Preserve the issuing-source branch and nested directory structure
+        Record its identity and content hash
+
+        Load its data inventory
+
+        Verify the source path and hash match the inventoried original
+        Resolve each XPath using its recorded namespace bindings
+        Require exactly one intended occurrence per entry
+        Reject duplicate entries resolving to the same occurrence
+        Check inventory completeness within the agreed inventory scope
+        Record missing coverage or unresolved scope instead of claiming complete coverage
+
+        IF the inventory cannot be matched to the XML:
+            Record a preparation problem
+            Do not generate cases for this file until resolved
+
+        Register relationships in RESULTS_GRAPH:
+            campaign -> source XML -> data inventory
+
+        [UNDECIDED: validate the unchanged XML as a baseline]
+
+        Call MEASURE_CONSTRAINT_DEPENDENCIES for this source XML's inventory,
+        using the pinned KG revision and recorded occurrence bindings
+
+        Create a case registry for this source XML and inventory version
+
+        FOR EACH removable data point in the inventory:
+            Register the singleton omission set containing that data point
+            Label its coverage purpose INDIVIDUAL_OMISSION
+
+        FOR EACH reviewed combined-omission case definition returned by the KG:
+            Bind its data-point roles to concrete entries in this inventory
+            Respect same-group, repeated-occurrence, and cross-property scope
+            Evaluate its source prerequisites and applicability conditions
+
+            IF the definition is not applicable to this source XML:
+                Record NOT_APPLICABLE for this source, with the reason
+                Do not count it as executed coverage
+                Continue with the next definition
+
+            IF applicability or binding cannot be resolved:
+                Record an unresolved binding or missing-prerequisite gap
+                Do not guess the intended occurrences
+                Continue with the next definition
+
+            FOR EACH binding selected by the case definition:
+                Form the combined omission set from bound inventory entries
+                Require at least two distinct source-XML-plus-XPath identities
+                Register the omission set
+                Label its coverage purpose COUPLED_CONSTRAINT_EXCEPTION
+                Link the set to its KG definition ID/revision, constraint IDs,
+                classifications, concrete binding, and selection rationale
+
+        Across all source XML files, report any reviewed case definition
+        for which no suitable source/binding was found as uncovered
+
+        WHEN registering any omission set:
+            Treat the set as unordered
+            Use stable inventory entry identities in canonical order
+            solely for identity and duplicate detection
+            If already registered, merge its coverage purposes and rule links
+            Do not create separate cases for different removal orders
+
+        Do not enumerate all subsets of the complete data inventory
+        Generate combined omissions only for the classified exceptions
+        [UNDECIDED: reviewed KG case definitions still need to be authored;
+         KG vocabulary, binding syntax, and review workflow remain to be specified]
+
+        FOR EACH distinct registered omission set:
+
+            Load the original XML into a fresh working document
+            Do not derive this case from a previously modified case
+
+            Resolve all selected XPaths against the unmodified working document
+            Retain those target node references before performing any removals
+            Do not re-evaluate positional XPaths after sibling removal
+            If targets overlap as ancestor/descendant, record an unresolved
+            mutation-semantics case rather than assume independent removals
+            Remove exactly the selected data points
+            [UNDECIDED: element, attribute, value, or group removal]
+
+            Confirm that only the intended changes were made
+
+            Assign a stable case identity based on:
+                source XML identity
+                inventory version
+                canonical unordered set of selected inventory entry identities
+                mutation method
+
+            Assign a distinct generated XML filename for this case
+            [UNDECIDED: exact generated filename convention]
+
+            Write the modified XML beneath the corresponding
+            generated directory under TEST_FILE_ROOT
+            Do not overwrite originals or a different generated case
+
+            Record its project-relative path and content hash
+
+            Obtain the expected report content for the complete omission set
+            Use the pinned constraint and expected-report definition revisions
+            Do not infer it by simply joining individual-omission reports
+
+            IF expected report content is unavailable:
+                Record that the case needs expectation preparation
+                [UNDECIDED: may it still be executed?]
+
+            Register relationships in RESULTS_GRAPH:
+                source XML -> omission case
+                omission case -> generated XML file
+                omission case -> removed data points
+                omission case -> expected report content
+                omission case -> KG case definition ID and revision
+                omission case -> constraint IDs and classification revisions
+                omission case -> concrete inventory binding
+
+            Queue the case for execution
+
+    Generate cases incrementally so the entire campaign does not
+    have to be materialized before execution begins
+
+
+PROCEDURE MEASURE_CONSTRAINT_DEPENDENCIES
+
+    Use the complete selected occurrence inventory for this source XML
+    Query reviewed constraint dependencies from the pinned KG revision
+    Bind their roles and triggers to exact inventory entries within this file
+    Include potentially relevant conditional dependencies, not merely rules
+    currently firing; omissions may change conditions
+    Record excluded/inapplicable constraints and unresolved bindings
+    Initialize one node per source XML identity plus occurrence-specific XPath
+
+    FOR EACH reviewed constraint with resolved participant bindings:
+        Let P be its distinct bound occurrence nodes
+        FOR EACH unordered pair of distinct nodes in P:
+            Add one undirected edge if not already present
+            Attach the originating constraint ID to the edge
+        Retain the original multi-point constraint relationship in the KG
+
+    Record unresolved classifications, participant bindings, and scope gaps
+    Label the measurement PROVISIONAL if these can leave dependencies unknown
+    Degree zero means no known connection in this projection;
+    it is not proof of independence where review or bindings are incomplete
+
+    Let N = total nodes and I = nodes having degree zero
+    Measure 1: isolated_node_percentage = 100 * I / N
+        If N = 0, report NOT_APPLICABLE rather than dividing by zero
+        Retain I and N with the percentage
+
+    Find all connected components, including singleton nodes
+    Measure 2: connected_component_size_distribution
+        Record number of components for each node count
+        Record total component count and largest component node count
+        Record largest component percentage of N when N > 0
+        If N = 0, report no components and largest size NOT_APPLICABLE
+
+    FOR EACH component C:
+        Let n_C = its node count and m_C = its distinct edge count
+        Measure 3: component_density = 2 * m_C / (n_C * (n_C - 1))
+            For n_C = 1, record density 0 by explicit convention
+        Record component identity/membership, n_C, m_C, density,
+        and originating constraint references
+
+    Persist the measurement with source XML identity, inventory version,
+    KG revision, projection revision,
+    selection criteria, review completeness, and calculation time
+    Link the campaign to this measurement in RESULTS_GRAPH
+
+    Use these measures to describe and organize dependency groups
+    Do not use them as proof of validator correctness, test completeness,
+    or authority to discard KG-defined combined-omission cases
+    Do not enumerate every subset merely because nodes share a component
+
+PROCEDURE VALIDATE_SUBMISSION (required validator behavior)
+
+    Parse and validate the submitted XML against the governed schema
+    Record the schema assessment and its findings
+
+    IF parsing fails or schema validation completes with rejection:
+        Record schema stage FAIL and preserve its findings
+        Record data stage NOT_RUN_SCHEMA_GATE
+        Do not invoke data-constraint evaluators
+        Return a non-passing validation report
+
+    ELSE IF schema assessment is unavailable, interrupted, or incomplete:
+        Record schema stage ERROR or INCOMPLETE, not a schema rejection
+        Record data stage NOT_RUN_SCHEMA_GATE
+        Do not invoke data-constraint evaluators
+        Return an operationally incomplete/non-passing report
+
+    ELSE IF schema assessment explicitly passes for these XML bytes:
+        Record schema stage PASS
+        Execute the selected data constraints and record their coverage/findings
+        Overall success requires schema PASS and successful completion of
+        the required data checks without disqualifying findings
+
+    Empty and whitespace-only data values may reach data validation only
+    if the governed schema accepts that representation
+    [UNDECIDED: which missing-value mutation variants the planner generates]
+
+PROCEDURE EXECUTE_CAMPAIGN
+
+    WHILE campaign has unfinished cases:
+
+        IF campaign is paused:
+            Preserve progress
+            Wait until resumed
+
+        Wait until REQUEST_SCHEDULE permits another request
+
+        Select the next eligible case
+
+        Resolve the case's generated XML path from PROJECT_ROOT
+        Submit that generated XML file for one validation cycle
+        Require the validator to follow VALIDATE_SUBMISSION below
+        This stage gate belongs to the validator, not only to the test runner
+
+        Record:
+            case identity
+            execution identity
+            validation cycle identity, if supplied
+            validator version/configuration
+            pinned KG revision and expected-report revision
+            start time
+
+        Wait for validation to complete
+        [UNDECIDED: timeout and retry rules]
+
+        IF submission or execution fails operationally:
+            Record the operational failure separately
+            Do not treat it as an expected validation finding
+            Apply the agreed retry policy
+
+        ELSE:
+            Capture the complete validation report
+            Preserve the report as evidence
+
+            Capture schema-stage status and data-stage execution evidence
+            If schema did not pass but data validation executed:
+                Record SCHEMA_GATE_VIOLATION as an implementation discrepancy
+                Do not mark the case MATCH even if some findings match
+
+            Compare actual stage behavior and report with expected content
+            For expected schema rejection, compare schema findings and verify
+            data validation was NOT_RUN_SCHEMA_GATE
+            Do not report blocked data findings as missing data-rule findings
+            Do not count a schema-rejected case as data-constraint coverage
+            If schema success was expected, schema rejection is a discrepancy
+            Report unavailable stage evidence as UNVERIFIABLE, not proven gating
+
+            Classify the comparison:
+                MATCH
+                EXPECTED FINDINGS MISSING
+                UNEXPECTED FINDINGS PRESENT
+                FINDING CONTENT DIFFERS
+                EXPECTATION NOT YET DEFINED
+
+            Record all differences and completion time
+
+        Update RESULTS_GRAPH with execution and comparison relationships
+        Preserve earlier execution results
+
+        Refresh the web-visible campaign status
+
+        Save progress so execution can resume after interruption
+
+
+PROCEDURE DISPLAY_RESULTS
+
+    Show campaign progress and remaining work
+
+    Allow navigation:
+        source XML
+            -> data inventory
+            -> omitted data points
+            -> generated case
+            -> validation execution
+            -> actual report
+            -> expected report
+            -> comparison differences
+
+    Show coverage by:
+        source XML
+        omitted data point
+        omission count
+        individual-omission versus coupled-exception coverage
+        constraint ID and exception classification
+        uncovered exceptions and missing prerequisites
+        validator version
+
+    Show dependency measures for the selected KG/projection revision:
+        isolated-node count, total-node count, and isolated-node percentage
+        connected-component size distribution and largest component
+        each component's density with its node and edge counts
+        links from components to constraints, case definitions, and results
+        provisional status and unresolved classification/binding counts
+
+    Show schema PASS/FAIL/ERROR/INCOMPLETE, data-stage execution status,
+    schema-gate violations, and unavailable stage evidence separately
+    Show operational failures separately from report mismatches
+
+PROCEDURE HANDLE_KG_REVISION
+
+    Publish reviewed classification and case-definition changes as new revisions
+    Preserve earlier revisions referenced by campaigns and results
+    Do not silently change the definitions of an in-progress campaign
+    Plan a new campaign or explicit campaign revision to use the new KG revision
+    Keep historical results linked to the definitions actually used
+    Recompute dependency measures for the new revision without overwriting
+    earlier measurements; compare like projection scopes and definitions
+
+    [UNDECIDED: whether CONSTRAINT_KG and RESULTS_GRAPH use separate named
+     graphs or another physical arrangement; their logical ownership is distinct]
+
+CURRENT_IMPLEMENTATION_DISCREPANCY (source inspection: 2026-12-02)
+
+    Status: OPEN; documentation only, no application fix applied
+    app/services/validation.py calls evaluate_required_data when root exists
+    and schema_assessment exists (lines 128-132 at inspection).
+    It does not require schema_assessment.schema_valid at that entry gate.
+    The schema_valid check at line 190 affects overall passed status only.
+    Thus a parseable UAD document with a schema rejection can still receive
+    data evaluation. This violates VALIDATION_STAGE_POLICY.
+    app/services/account_cycle_validation.py calls this service at line 236;
+    its later check at line 240 requires well_formed, not schema_valid, and
+    does not prevent data evaluation that has already occurred.
+
+    Evidence is inspection of saved source, not a new runtime test.
+    Future verification must establish no data-evaluator invocation after
+    schema rejection or schema assessment error, and normal data evaluation
+    after schema success. Merely hiding data findings is insufficient.
+    Application remediation and regression verification remain outstanding.

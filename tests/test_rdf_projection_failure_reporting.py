@@ -1,9 +1,12 @@
 """Acceptance test for IT-4R4S1 RDF projection failure reporting."""
 
+from pathlib import Path
+
 from fastapi.testclient import TestClient
 from rdflib import Literal, RDF
 
 from app.core.namespaces import UAD
+from app import main as main_module
 from app.main import app
 from app.services.rdf_projection import RdfProjector
 from app.services.validation import validation_service
@@ -16,6 +19,19 @@ def test_rdf_projection_failure_is_recorded_and_stops_the_pipeline(
     monkeypatch,
 ) -> None:
     """A projection failure is reported and no dependent stage runs."""
+
+    # This scenario asserts Developer-only pipeline details. Select the real
+    # profile explicitly and let monkeypatch restore the prior application
+    # configuration when the test finishes.
+    configuration = (
+        Path(main_module.__file__).resolve().parents[1]
+        / "config" / "configuration.developer.ttl"
+    )
+    assert configuration.is_file(), "SETUP: Developer configuration must exist."
+    monkeypatch.setattr(app.state, "configuration_file", configuration)
+    profile = client.get("/configuration/experience")
+    assert profile.status_code == 200
+    assert profile.json()["shows_pipeline_stages"] is True
 
     technical_message = "projection engine could not create a graph"
 

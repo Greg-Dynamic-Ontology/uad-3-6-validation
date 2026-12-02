@@ -1,179 +1,170 @@
-@IT-67
-Feature: Purchase account-owned UAD validation credit packages
-  As an authorized customer-account billing administrator
-  I want to purchase a defined package of validation credits
-  So that my account can pay for UAD report validation
+# Startup dependency gate. Availability is verified by a successful read-only
+# request to the configured GraphDB repository-list endpoint with a valid
+# response. It does not establish repository-specific readiness or data validity.
+#
+# Interactive startup offers recovery choices. Noninteractive startup fails
+# promptly with an actionable diagnostic instead of waiting for operator input.
+# Every supported application entry point must enforce the readiness gate.
+#
+# UAD may launch GraphDB only through an explicitly configured local startup
+# command, after the operator selects that option. Endpoint configuration alone
+# does not authorize starting a process or provisioning a server.
+#
+# Live QA (LQAS): use a dedicated development instance. Record the choice,
+# sanitized endpoint, diagnostic category and final startup outcome. Do not stop
+# shared services, disclose secrets, or alter persistent repositories.
 
-  # Supersedes the package examples in IT-45R1S1 and the $1,500 balance and
-  # daily loaded-value limits in IT-45R5 for the packages specified here.
-  # These packages do not require commercial invoicing solely because of value.
-  # Other IT-44 account and permission requirements remain in force.
-  # Payment-provider selection is deferred; these are provider-independent contracts.
+@IT-76
+Feature: Verify GraphDB availability and offer recovery during UAD startup
+  As a UAD operator
+  I want to verify GraphDB availability and choose how to recover when it is unavailable
+  So that I can start UAD without accepting work before its required graph service is available
 
   Background:
-    Given customer accounts and billing permissions are governed by IT-44
-    And the payment integration uses a configured external payment provider
-    And the server maintains a versioned credit-package catalog
-    And monetary amounts are recorded in exact United States dollar cents
-    And payments and credit-ledger changes are durably recorded
+    Given GraphDB is a required dependency of UAD
+    And startup uses the GraphDB endpoint and access configuration for the selected environment
+    And each availability check has a positive finite timeout and a bounded attempt limit
 
-  @IT-67R1
-  Rule: The customer buys a package at its recorded catalog price
+  @IT-76R1
+  Rule: UAD reports readiness only after GraphDB availability is verified
 
-    @IT-67R1S1
-    Scenario Outline: Offer the approved credit packages
-      When an authorized billing administrator views available credit packages
-      Then the catalog offers <credits> credits for <price_cents> United States cents
-      And it identifies the package and catalog version
-      And it displays the total price and credit quantity before payment
+    @IT-76R1S1 @LQAS
+    Scenario: Continue startup when GraphDB is already available
+      Given the configured GraphDB service returns HTTP 200 with a valid repository-list response
+      When UAD starts
+      Then UAD records a successful GraphDB availability check
+      And startup continues through its remaining checks without a GraphDB recovery prompt
+      And UAD does not start another GraphDB process
+      And success of this check does not bypass any other startup requirement
 
-      Examples:
-        | credits | price_cents |
-        | 100     | 50000       |
-        | 500     | 210000      |
-        | 1000    | 400000      |
+    @IT-76R1S2 @LQAS
+    Scenario: Offer recovery choices when the GraphDB check fails
+      Given UAD is starting interactively
+      When GraphDB availability cannot be verified within the configured check bounds
+      Then UAD does not report readiness or accept normal application work
+      And it displays an actionable diagnostic and the configured endpoint without secrets
+      And it offers these choices:
+        | choice | action                  |
+        | 1      | Start GraphDB manually  |
+        | 2      | Have UAD start GraphDB  |
+        | 3      | Abort UAD startup       |
+      And no choice is selected automatically
+      And invalid input redisplays the choices without starting a process
 
-    @IT-67R1S2
-    Scenario: Preserve an accepted purchase quote when catalog prices change
-      Given an account has a recorded purchase quote identifying its package, quantity, price, currency, and catalog version
-      When a new catalog version changes a package price
-      Then the recorded quote retains its original terms for its configured validity period
-      And a new purchase uses the currently effective catalog version
-      And the customer must accept a new quote if the earlier quote is no longer valid
-
-    @IT-67R1S3
-    Scenario: Reject client-supplied price or quantity changes
-      Given the customer selects a catalog package
-      When a purchase request substitutes a different price, currency, or credit quantity
-      Then the server rejects the inconsistent purchase request
-      And no payment or credit issuance is initiated for the substituted terms
-
-    @IT-67R1S4
-    Scenario Outline: Permit a package that exceeds the former retail limit
-      Given an active account is authorized to purchase credits
-      When its billing administrator selects the <credits> credit package
-      Then the package can proceed to checkout at its catalog price
-      And the former $1,500 balance and daily loaded-value limits do not reject the purchase
+    @IT-76R1S3
+    Scenario Outline: Explain why the availability check failed
+      Given the configured GraphDB check encounters <condition>
+      When UAD reports the failed check
+      Then the diagnostic identifies <category>
+      And it does not expose passwords, tokens, or credentials embedded in URLs
+      And an authentication or access failure is not described as proof that GraphDB is stopped
 
       Examples:
-        | credits |
-        | 500     |
-        | 1000    |
+        | condition                                       | category              |
+        | connection refused                              | connection failed     |
+        | no response before the timeout                  | timeout               |
+        | HTTP 401                                        | authentication failed |
+        | HTTP 403                                        | access denied         |
+        | HTTP 503                                        | service unavailable   |
+        | HTTP 200 with an invalid repository-list response| unexpected response   |
 
-  @IT-67R2
-  Rule: Checkout belongs to the verified customer account
+  @IT-76R2
+  Rule: The operator controls GraphDB startup recovery
 
-    @IT-67R2S1
-    Scenario: Start hosted checkout for the selected account and package
-      Given a signed-in user has active credit-purchasing permission in a customer account
-      When the user confirms a package purchase
-      Then the server records a pending purchase with a stable identity and the accepted quote
-      And the server creates a provider-hosted checkout associated with that purchase
-      And payment-card entry is handled by the payment provider
-      And the purchase records the verified actor and customer account
-      And no credits are issued merely because checkout started
+    @IT-76R2S1 @LQAS
+    Scenario: Let the operator start GraphDB manually
+      Given UAD has displayed the GraphDB recovery choices
+      When the operator selects "Start GraphDB manually"
+      Then UAD explains that the operator must start the configured GraphDB service
+      And UAD waits for the operator to request another check or return to the recovery choices
+      And UAD does not start GraphDB itself
+      When the operator requests another check
+      Then UAD performs a fresh bounded availability check
+      And success allows UAD startup to continue
+      And failure displays the diagnostic and offers the recovery choices again
 
-    @IT-67R2S2
-    Scenario: Deny a purchase without account billing permission
-      Given a user lacks active credit-purchasing permission in the requested account
-      When the user requests checkout through the browser or API
-      Then access is denied
-      And no checkout, purchase obligation, or credit issuance is created
-      And client-supplied actor identities do not replace verified authorization
+    @IT-76R2S2 @LQAS
+    Scenario: Start the configured local GraphDB instance through UAD
+      Given UAD has displayed the GraphDB recovery choices
+      And the configured endpoint belongs to a local GraphDB instance
+      And an explicit GraphDB startup command is configured for that instance
+      And the failure is consistent with an unavailable service
+      When the operator selects "Have UAD start GraphDB"
+      Then UAD performs a fresh availability check before launching a process
+      And if GraphDB is already available UAD continues startup without launching it
+      And otherwise UAD invokes the configured startup command once
+      And UAD checks availability within a finite startup-wait period
+      And only a successful availability check allows UAD startup to continue
+      And successful process creation alone is not treated as GraphDB readiness
 
-    @IT-67R2S3
-    Scenario: Reuse checkout when the same purchase request is retried
-      Given an account-scoped purchase request has been recorded with an idempotency key
-      When the same purchase request is repeated with the same key
-      Then the existing purchase and its checkout outcome are returned
-      And a second chargeable purchase is not created
-      And reuse of that key with different purchase terms is rejected
-
-  @IT-67R3
-  Rule: Only a verified captured payment issues purchased credits
-
-    @IT-67R3S1
-    Scenario Outline: Credit a confirmed package purchase exactly once
-      Given a pending purchase records <credits> credits for <price_cents> United States cents
-      When the server verifies that the provider captured that amount in the correct currency for that purchase
-      Then exactly <credits> purchased credits are issued to the recorded customer account
-      And the ledger links the credits to the purchase, captured payment, and catalog version
-      And the customer receives a payment receipt
-      And the browser shows the updated available-credit balance
-
-      Examples:
-        | credits | price_cents |
-        | 100     | 50000       |
-        | 500     | 210000      |
-        | 1000    | 400000      |
-
-    @IT-67R3S2
-    Scenario Outline: Preserve the balance when payment is not captured
-      Given an account has a pending package purchase
-      When its payment outcome is <outcome>
-      Then no purchased credits are issued
-      And the browser accurately identifies the purchase state
-      And the existing credit balance is unchanged
+    @IT-76R2S3
+    Scenario Outline: Explain why automatic GraphDB startup cannot proceed
+      Given UAD has displayed the GraphDB recovery choices
+      And <condition>
+      When the operator selects "Have UAD start GraphDB"
+      Then UAD explains why automatic startup cannot proceed
+      And it does not guess a command, launch another instance, or request elevated privileges
+      And it offers manual recovery or abort
 
       Examples:
-        | outcome                 |
-        | declined                |
-        | canceled                |
-        | pending                 |
-        | authorized but uncaptured |
+        | condition                                             |
+        | the configured GraphDB endpoint is remote             |
+        | no local GraphDB startup command is configured         |
+        | the configured startup command is invalid              |
+        | the failure is authentication or access denial         |
+        | the endpoint returned an unexpected response           |
 
-    @IT-67R3S3
-    Scenario: Do not trust a browser success redirect as payment confirmation
-      Given the browser returns from checkout claiming success
-      And no captured payment has been independently verified
-      When the customer views the purchase
-      Then the purchase remains unconfirmed
-      And no credits are issued from browser-supplied success parameters
+    @IT-76R2S4 @LQAS
+    Scenario: Recover when an attempted GraphDB launch fails
+      Given the operator has requested that UAD start GraphDB
+      When the launch fails or GraphDB remains unavailable beyond the startup-wait period
+      Then UAD displays the launch or availability failure without exposing secrets
+      And UAD does not report readiness
+      And UAD offers the three recovery choices again
+      And UAD does not automatically repeat the launch
+      And any new launch request first checks whether GraphDB has become available
 
-    @IT-67R3S4
-    Scenario: Reject an unauthenticated provider notification
-      Given a payment notification fails provider-origin verification
-      When the service receives the notification
-      Then no financial or credit state is changed
-      And the rejection is recorded for review without exposing payment secrets
+    @IT-76R2S5 @LQAS
+    Scenario: Abort UAD startup
+      Given UAD is waiting for a GraphDB recovery decision
+      When the operator selects "Abort UAD startup"
+      Then UAD ends startup with a nonzero exit status
+      And UAD does not report readiness or accept normal application work
+      And UAD does not stop an existing GraphDB process
+      And UAD does not stop a GraphDB process launched during an earlier recovery attempt
+      And UAD does not change repositories or their contents
 
-    @IT-67R3S5
-    Scenario: Hold an inconsistent captured payment for reconciliation
-      Given a captured-payment notification has verified provider origin
-      But its amount, currency, purchase reference, or merchant environment does not match the recorded purchase
-      When the service reconciles the notification
-      Then no credits are issued from that inconsistent notification
-      And the payment and discrepancy are retained for financial review
+  @IT-76R3
+  Rule: All startup paths enforce the dependency gate without destructive side effects
 
-    @IT-67R3S6
-    Scenario: Apply repeated and concurrent payment notifications once
-      Given a captured payment corresponds to one recorded purchase
-      When its successful outcome arrives repeatedly or concurrently with different notification identities
-      Then that payment issues the purchased credits only once
-      And notification identity alone does not permit duplicate issuance
-      And an older pending notification does not undo the confirmed capture
+    @IT-76R3S1
+    Scenario: Fail noninteractive startup instead of waiting for input
+      Given UAD starts without an interactive operator-input channel
+      When GraphDB availability cannot be verified
+      Then UAD fails startup within the configured check bounds
+      And it returns a nonzero exit status with an actionable diagnostic
+      And it does not wait for input or automatically start GraphDB
 
-  @IT-67R4
-  Rule: Payment and credit records survive interruption
+    @IT-76R3S2
+    Scenario: Enforce availability across supported startup entry points
+      Given the configured GraphDB service is unavailable
+      When UAD starts through any supported application startup entry point
+      Then that entry point cannot bypass the GraphDB readiness gate
+      And interactive startup offers the recovery choices
+      And noninteractive startup fails with a diagnostic
 
-    @IT-67R4S1
-    Scenario: Recover a captured payment after a lost notification or application restart
-      Given the provider captured a recorded purchase
-      And local confirmation has not completed
-      When reconciliation verifies the provider outcome after the application restarts
-      Then the purchase and its credit issuance are completed exactly once
-      And the customer can retrieve the durable purchase and updated balance
+    @IT-76R3S3
+    Scenario: Preserve GraphDB data during startup checks and recovery
+      When UAD checks GraphDB availability or performs operator-selected startup recovery
+      Then availability probes make only read-only requests
+      And UAD does not create, update, clear, or delete repositories
+      And UAD does not change data, shapes, permissions, or server configuration
 
-    @IT-67R4S2
-    Scenario: Avoid partial payment-confirmation commits
-      Given a verified captured payment is being applied
-      When storage fails before the local purchase and credit issuance commit
-      Then no partially issued package is exposed as available credits
-      And retrying confirmation can complete the purchase without another payment
-
-    @IT-67R4S3
-    Scenario: Recover receipt delivery without repeating the financial transaction
-      Given a captured purchase and its credit issuance are committed
-      When receipt delivery fails
-      Then the purchase remains paid and its credits remain issued
-      And receipt delivery can be retried without another charge or credit issuance
+    @IT-76R3S4
+    Scenario: Reject invalid availability-check configuration
+      Given the GraphDB endpoint or availability-check bounds are missing or invalid
+      When UAD starts
+      Then UAD explains the configuration problem
+      And it does not silently use another endpoint or unbounded timeout
+      And it does not launch GraphDB or report readiness
+      And startup ends with a nonzero exit status

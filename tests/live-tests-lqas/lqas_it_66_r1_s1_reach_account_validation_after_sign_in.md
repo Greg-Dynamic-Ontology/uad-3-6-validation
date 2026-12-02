@@ -1,4 +1,4 @@
-# Live QA Script — IT-64R1S1
+# Live QA Script — IT-66R1S1
 
 Scenario: **Reach the account validation page after successful sign-in.**
 

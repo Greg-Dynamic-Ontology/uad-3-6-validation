@@ -1,0 +1,5 @@
+| Source ID | mSecure record                             | Credential                                                  | Where used                                       |
+|-----------|--------------------------------------------|-------------------------------------------------------------|--------------------------------------------------|
+| **1**     | **WorkOS - UAD 3.6**                       | `WORKOS_CLIENT_ID`                                          | **Local**, at the server’s Client ID prompt      |
+| **2**     | **WorkOS - UAD 3.6**                       | `WORKOS_API_KEY`                                            | **Local**, at the server’s hidden API-key prompt |
+| **3**     | **WorkOS Dynamic-Ontology Email Personas** | `developer@dynamicontology.com` and that persona’s password | **Test browser**, to sign into UAD               |

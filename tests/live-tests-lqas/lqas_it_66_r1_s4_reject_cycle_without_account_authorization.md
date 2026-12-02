@@ -1,4 +1,4 @@
-# Live QA Script — IT-64R1S4
+# Live QA Script — IT-66R1S4
 
 Scenario: **Reject a cycle request without account authorization.**
 

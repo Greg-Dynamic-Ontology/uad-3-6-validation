@@ -1,4 +1,4 @@
-# Live QA Script — IT-64R1S3
+# Live QA Script — IT-66R1S3
 
 ## Scenario
 
@@ -22,7 +22,7 @@ Use a dedicated test account. Keep passwords, API keys, session-cookie values, a
 
 ## Before starting
 
-1. Confirm the IT-64R1S3 router change is saved in:
+1. Confirm the IT-66R1S3 router change is saved in:
 
    `C:\Users\grego\projects\uad-3-6-validation\app\api\customer_validation_entry.py`
 
@@ -39,7 +39,7 @@ Use a dedicated test account. Keep passwords, API keys, session-cookie values, a
 
 5. Use `localhost` consistently in the browser. Open the running application through HTTP; do not open `site\index.html` from disk.
 
-6. Have the actual dedicated customer account ID available from IT-64R1S1. In the addresses below, replace `ACCOUNT_ID` with that ID. An invented ID can check the sign-in prompt but cannot demonstrate protection of an existing account's history.
+6. Have the actual dedicated customer account ID available from IT-66R1S1. In the addresses below, replace `ACCOUNT_ID` with that ID. An invented ID can check the sign-in prompt but cannot demonstrate protection of an existing account's history.
 
 ## A. Record the existing account's cycle inventory
 
@@ -103,7 +103,7 @@ Use a dedicated test account. Keep passwords, API keys, session-cookie values, a
 
 3. **Expected clues:** the browser follows UAD's `/login` route and reaches the real hosted WorkOS authentication page over HTTPS. It offers the configured sign-in options.
 
-4. Stop before entering credentials. This part proves that unauthenticated account entry leads to authentication; completing sign-in is covered by IT-64R1S1.
+4. Stop before entering credentials. This part proves that unauthenticated account entry leads to authentication; completing sign-in is covered by IT-66R1S1.
 
 5. **RED:** a dead link, JSON error in place of the sign-in flow, redirect loop, or access to the account page without authentication.
 
@@ -136,7 +136,7 @@ If the browser cannot create the test cookie, record this manual section as BLOC
    ".venv\Scripts\python.exe" -B -m pytest tests\test_it_64_r1_s3_require_sign_in_before_account_cycle.py --headed -q --tb=short -p no:cacheprovider
    ```
 
-5. For an existing-account check, set the completed IT-64 profile in this test terminal before running pytest:
+5. For an existing-account check, set the completed IT-66 profile in this test terminal before running pytest:
 
    ```bat
    set "UAD_IT64_CUSTOMER_PROFILE=C:\Users\grego\projects\uad-3-6-validation\tests\fixtures\it_64\r1\s1\customer-profile.json"
@@ -157,4 +157,4 @@ Record **GREEN** when:
 
 Attach or reference the prompt screenshot, hosted sign-in screenshot, before/after inventory, and pytest summary. Record any manual section that was blocked separately.
 
-This script verifies IT-64R1S3. It does not certify report submission, payment collection, or the full IT-64 workflow.
+This script verifies IT-66R1S3. It does not certify report submission, payment collection, or the full IT-66 workflow.
