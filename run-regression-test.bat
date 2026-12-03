@@ -1,5 +1,5 @@
 @echo off
-setlocal
+setlocal DisableDelayedExpansion
 
 cd /d "%~dp0"
 if errorlevel 1 exit /b 1
@@ -18,9 +18,30 @@ echo   Local     - UAD server must be running.
 echo   Local (2) - GraphDB must be available.
 echo   Local (3) - Run this script and answer test prompts.
 echo.
+echo WorkOS setup for this regression run:
+echo Use credential set 1 from mSecure:
+echo   WorkOS - UAD 3.6 / WORKOS_CLIENT_ID
+echo Use the same Client ID as the running UAD server.
+echo.
+
+set "WORKOS_CLIENT_ID="
+set /p "WORKOS_CLIENT_ID=WorkOS test Client ID: "
+
+if not defined WORKOS_CLIENT_ID (
+    echo ERROR: A WorkOS Client ID is required.
+    exit /b 1
+)
+
+set "WORKOS_REDIRECT_URI=http://localhost:4000/auth/callback"
+
+echo.
+echo Redirect URI: http://localhost:4000/auth/callback
+echo This URI must be registered in the same WorkOS environment.
+echo IT-2R5S1 does not require an API key.
+echo.
 echo Complete sign-in in each browser opened by a test.
 echo Use credential set 3 for the prepared customer user.
-echo Use credential set 4 if an email verification code is requested.
+echo Use credential set 4 if email verification is requested.
 echo.
 echo Follow each test's instructions and terminal confirmations.
 echo Let the tests control and close their own browsers.
