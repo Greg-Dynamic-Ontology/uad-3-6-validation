@@ -29,6 +29,7 @@ def _counts(store):
         return result
 
 
+@pytest.mark.explicit_playwright
 def test_it_66_r1_s4_reject_cycle_request_without_account_authorization():
     from playwright.sync_api import sync_playwright, TimeoutError as BrowserTimeout
 

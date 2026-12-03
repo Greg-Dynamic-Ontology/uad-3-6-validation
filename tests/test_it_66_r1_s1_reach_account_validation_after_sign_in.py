@@ -38,6 +38,7 @@ def _inventory(store, account_id):
         return result
 
 
+@pytest.mark.explicit_playwright
 def test_it_66_r1_s1_reach_account_validation_after_sign_in():
     from playwright.sync_api import sync_playwright, expect, TimeoutError as BrowserTimeout
 

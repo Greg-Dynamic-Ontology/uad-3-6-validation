@@ -71,6 +71,7 @@ def _snapshot(store, account_id):
     return result
 
 
+@pytest.mark.explicit_playwright
 def test_it_75_r2_s1_sign_out_from_customer_account_page():
     from playwright.sync_api import sync_playwright, Error as BrowserError, TimeoutError as BrowserTimeout
 

@@ -102,6 +102,7 @@ def _snapshot(store, account_id):
     return result
 
 
+@pytest.mark.explicit_playwright
 def test_it_75_r2_s4_repeat_sign_out_without_valid_local_session():
     from playwright.sync_api import Error as BrowserError
     from playwright.sync_api import sync_playwright

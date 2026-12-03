@@ -49,16 +49,31 @@ echo Do not upload reports or click Sign out unless instructed.
 echo.
 echo Tests requiring credits or other prepared data still require
 echo their documented setup. This script does not provision data.
+echo Before Phase 2, verify development credits are available.
+echo If needed, run run-app-add-2-credits.bat in another CMD window.
 echo.
 pause
 
-".venv\Scripts\python.exe" -B -m pytest tests --headed -s -vv --tb=long --durations=10 --maxfail=0 -p no:cacheprovider
-set "regression_exit_code=%ERRORLEVEL%"
+echo Phase 1 - Standard regression
+".venv\Scripts\python.exe" -B -m pytest tests --headed -s -vv --tb=long --durations=10 --maxfail=0 -p no:cacheprovider -m "not explicit_playwright"
+set "phase1_exit_code=%ERRORLEVEL%"
+if "%phase1_exit_code%"=="2" exit /b 2
+
+echo.
+echo Phase 2 - Explicit Playwright regression
+echo Verify development credits before continuing.
+pause
+".venv\Scripts\python.exe" -B -m pytest tests --headed -s -vv --tb=long --durations=10 --maxfail=0 -p no:cacheprovider -m explicit_playwright
+set "phase2_exit_code=%ERRORLEVEL%"
+set "regression_exit_code=%phase1_exit_code%"
+if not "%phase2_exit_code%"=="0" set "regression_exit_code=%phase2_exit_code%"
+echo Phase 1 exit code: %phase1_exit_code%
+echo Phase 2 exit code: %phase2_exit_code%
 
 echo.
 echo ====================================================
 echo Regression finished with exit code %regression_exit_code%.
-echo Review the pytest summary above for passed, failed,
+echo Review both pytest phase summaries above for passed, failed,
 echo skipped, deselected, and error counts.
 echo ====================================================
 echo.

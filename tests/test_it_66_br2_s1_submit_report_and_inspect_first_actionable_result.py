@@ -172,6 +172,7 @@ def _reference_result(content, package_name):
     return coverage, finding
 
 
+@pytest.mark.explicit_playwright
 def test_it_66_br2_s1_submit_report_and_inspect_first_actionable_result(
     tmp_path,
 ):

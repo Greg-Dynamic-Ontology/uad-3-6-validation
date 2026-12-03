@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import sqlite3
 from urllib.parse import urlsplit
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -34,6 +35,7 @@ def _counts(store):
         return result
 
 
+@pytest.mark.explicit_playwright
 def test_it_66_r1_s2_preserve_demo_entry_behavior():
     from playwright.sync_api import sync_playwright, expect
 

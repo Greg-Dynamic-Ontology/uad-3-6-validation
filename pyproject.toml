@@ -38,6 +38,7 @@ include = ["app*"]
 testpaths = ["tests"]
 markers = [
     "canonical_artifact: comprehensive tests that read or regenerate canonical project artifacts",
+    "explicit_playwright: tests that manage their own Playwright lifecycle",
 ]
 
 # Suppress only the known openpyxl print-layout warnings during tests.

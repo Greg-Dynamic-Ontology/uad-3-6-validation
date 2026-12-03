@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 import pytest
 
 
+@pytest.mark.explicit_playwright
 def test_it_75_r1_s1_open_signed_out_return_page_without_authentication():
     from playwright.sync_api import sync_playwright, expect, Error as BrowserError
 

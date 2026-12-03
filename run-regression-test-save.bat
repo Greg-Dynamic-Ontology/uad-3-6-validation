@@ -52,6 +52,8 @@ echo Do not upload reports or click Sign out unless instructed.
 echo.
 echo Tests requiring credits or other prepared data still require
 echo their documented setup. This script does not provision data.
+echo Before Phase 2, verify development credits are available.
+echo If needed, run run-app-add-2-credits.bat in another CMD window.
 echo.
 echo Pytest output will appear here and be saved to:
 echo   %~dp0regression-test.log
@@ -62,13 +64,13 @@ pause
 REM The child inherits terminal input.
 REM Read output in chunks so prompts without newlines remain visible.
 REM Merge standard error with standard output and preserve pytest's exit code.
-".venv\Scripts\python.exe" -B -u -c "import os, subprocess, sys; log = open('regression-test.log', 'wb'); command = [sys.executable, '-B', '-u', '-m', 'pytest', 'tests', '--headed', '-s', '-vv', '--tb=long', '--durations=10', '--maxfail=0', '-p', 'no:cacheprovider']; child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT); exec('try:\n    while True:\n        chunk = os.read(child.stdout.fileno(), 4096)\n        if not chunk:\n            break\n        sys.stdout.buffer.write(chunk)\n        sys.stdout.buffer.flush()\n        log.write(chunk)\n        log.flush()\n    result = child.wait()\nexcept KeyboardInterrupt:\n    try:\n        result = child.wait(timeout=10)\n    except subprocess.TimeoutExpired:\n        child.terminate()\n        child.wait()\n        result = 130\nfinally:\n    child.stdout.close()\n    log.close()\n'); sys.exit(result)"
+".venv\Scripts\python.exe" -B -u "%~dp0regression_log_runner.py"
 set "regression_exit_code=%ERRORLEVEL%"
 
 echo.
 echo ====================================================
 echo Regression finished with exit code %regression_exit_code%.
-echo Review the pytest summary above.
+echo Review both pytest phase summaries above.
 echo Log: %~dp0regression-test.log
 echo ====================================================
 echo.
