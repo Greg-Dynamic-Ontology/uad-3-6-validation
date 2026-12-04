@@ -30,8 +30,8 @@ def _counts(store):
 
 
 @pytest.mark.explicit_playwright
-def test_it_66_r1_s4_reject_cycle_request_without_account_authorization():
-    from playwright.sync_api import sync_playwright, TimeoutError as BrowserTimeout
+def test_it_66_r1_s4_reject_cycle_request_without_account_authorization(playwright):
+    from playwright.sync_api import TimeoutError as BrowserTimeout
 
     base = os.environ.get("UAD_IT66_BASE_URL", "http://localhost:4000").rstrip("/")
     store = Path(os.environ.get("UAD_CUSTOMER_STORE", str(ROOT / "data/customer-validation.sqlite3"))).resolve()
@@ -52,69 +52,69 @@ def test_it_66_r1_s4_reject_cycle_request_without_account_authorization():
         db.execute("INSERT INTO entry_accounts VALUES (?, ?, 1)", (account_id, "IT66 authorization test"))
         db.execute("INSERT INTO entry_memberships VALUES (?, ?, 'reviewer', 1)", (account_id, user_id))
     try:
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=False)
-            context = browser.new_context()
-            page = context.new_page()
+        # Pytest owns Playwright; this test owns its browser and context.
+        browser = playwright.chromium.launch(headless=False)
+        context = browser.new_context()
+        page = context.new_page()
+        try:
+            page.goto(base + "/login", wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_url(
+                lambda url: urlsplit(url).hostname == profile["hosted_sign_in_hostname"],
+                wait_until="domcontentloaded", timeout=30000,
+            )
+            print("Complete real sign-in in this test browser within three minutes. Do not upload a report.", flush=True)
             try:
-                page.goto(base + "/login", wait_until="domcontentloaded", timeout=30000)
                 page.wait_for_url(
-                    lambda url: urlsplit(url).hostname == profile["hosted_sign_in_hostname"],
-                    wait_until="domcontentloaded", timeout=30000,
+                    lambda url: urlsplit(url).netloc == urlsplit(base).netloc
+                    and urlsplit(url).path not in {"/login", "/auth/callback"},
+                    wait_until="domcontentloaded", timeout=180000,
                 )
-                print("Complete real sign-in in this test browser within three minutes. Do not upload a report.", flush=True)
-                try:
-                    page.wait_for_url(
-                        lambda url: urlsplit(url).netloc == urlsplit(base).netloc
-                        and urlsplit(url).path not in {"/login", "/auth/callback"},
-                        wait_until="domcontentloaded", timeout=180000,
+            except BrowserTimeout:
+                pytest.fail("SETUP: real hosted sign-in did not complete.", pytrace=False)
+            identity_response = context.request.get(base + "/account/context", timeout=30000)
+            assert identity_response.status == 200, "SETUP: sign-in must yield a verified account context."
+            identity = identity_response.json()
+            assert identity["user_account_id"] == user_id, "SETUP: sign in as the prepared test user."
+            selected = next(a for a in identity["accounts"] if a["customer_account_id"] == account_id)
+            assert selected["can_validate"] is False
+            assert "reviewer" in selected["roles"]
+            before = _counts(store)
+            # Body is structurally valid. Authorization must reject before
+            # report ingestion, credit authorization or lifecycle creation.
+            for spoof in (False, True):
+                payload = {
+                    "customer_account_id": account_id,
+                    "package_name": "unauthorized-test.xml",
+                    "xml_text": "<MESSAGE/>",
+                }
+                headers = {"Origin": base, "Idempotency-Key": uuid4().hex}
+                if spoof:
+                    payload.update(
+                        customer_account_id=profile["customer_account_id"],
+                        user_account_id="client-claimed-administrator",
+                        actor_id="client-claimed-administrator",
+                        role="validator",
                     )
-                except BrowserTimeout:
-                    pytest.fail("SETUP: real hosted sign-in did not complete.", pytrace=False)
-                identity_response = context.request.get(base + "/account/context", timeout=30000)
-                assert identity_response.status == 200, "SETUP: sign-in must yield a verified account context."
-                identity = identity_response.json()
-                assert identity["user_account_id"] == user_id, "SETUP: sign in as the prepared test user."
-                selected = next(a for a in identity["accounts"] if a["customer_account_id"] == account_id)
-                assert selected["can_validate"] is False
-                assert "reviewer" in selected["roles"]
-                before = _counts(store)
-                # Body is structurally valid. Authorization must reject before
-                # report ingestion, credit authorization or lifecycle creation.
-                for spoof in (False, True):
-                    payload = {
-                        "customer_account_id": account_id,
-                        "package_name": "unauthorized-test.xml",
-                        "xml_text": "<MESSAGE/>",
-                    }
-                    headers = {"Origin": base, "Idempotency-Key": uuid4().hex}
-                    if spoof:
-                        payload.update(
-                            customer_account_id=profile["customer_account_id"],
-                            user_account_id="client-claimed-administrator",
-                            actor_id="client-claimed-administrator",
-                            role="validator",
-                        )
-                        headers.update({
-                            "X-User-Id": "client-claimed-administrator",
-                            "X-Customer-Account-Id": profile["customer_account_id"],
-                            "X-Role": "validator",
-                        })
-                    response = context.request.post(
-                        base + "/validation-cycles?" + urlencode({"customer_account_id": account_id}),
-                        data=payload, headers=headers, timeout=30000,
-                    )
-                    assert response.status == 403, (
-                        "IT-66R1S4 requires authorization denial (403), not success, "
-                        f"sign-in failure, credit rejection or validation failure; got {response.status}."
-                    )
-                    assert "validation_cycle_id" not in response.json()
-                    assert _counts(store) == before, (
-                        "Denied requests must not create cycles, submissions, attempts or credit debits."
-                    )
-            finally:
-                context.close()
-                browser.close()
+                    headers.update({
+                        "X-User-Id": "client-claimed-administrator",
+                        "X-Customer-Account-Id": profile["customer_account_id"],
+                        "X-Role": "validator",
+                    })
+                response = context.request.post(
+                    base + "/validation-cycles?" + urlencode({"customer_account_id": account_id}),
+                    data=payload, headers=headers, timeout=30000,
+                )
+                assert response.status == 403, (
+                    "IT-66R1S4 requires authorization denial (403), not success, "
+                    f"sign-in failure, credit rejection or validation failure; got {response.status}."
+                )
+                assert "validation_cycle_id" not in response.json()
+                assert _counts(store) == before, (
+                    "Denied requests must not create cycles, submissions, attempts or credit debits."
+                )
+        finally:
+            context.close()
+            browser.close()
     finally:
         assert account_id.startswith(prefix) and len(account_id.removeprefix(prefix)) == 32
         with sqlite3.connect(store, timeout=10) as db:

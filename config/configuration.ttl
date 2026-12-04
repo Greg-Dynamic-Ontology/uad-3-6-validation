@@ -4,6 +4,7 @@
 
 <https://dynamicontology.com/uad36/configuration/user>
     rdf:type cfg:ApplicationConfiguration ;
+    cfg:graphdbEndpoint <http://localhost:7200> ;
     rdfs:label "UAD 3.6 user configuration" ;
     cfg:usesExperience cfg:UserExperience ;
     cfg:usesPipeline cfg:UadValidationPipeline ;

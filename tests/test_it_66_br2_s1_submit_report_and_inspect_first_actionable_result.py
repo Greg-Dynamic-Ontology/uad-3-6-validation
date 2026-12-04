@@ -11,6 +11,7 @@ Requires:
 No authentication, API responses, validation results, or persistence are mocked.
 Only a temporary report copy is modified. Created lifecycle evidence is retained.
 Run without concurrent submissions for the designated test account.
+Reuse pytest's Playwright fixture; do not start or stop a second runtime.
 """
 
 from datetime import datetime, timezone
@@ -27,7 +28,6 @@ import pytest
 from playwright.sync_api import (
     TimeoutError as BrowserTimeout,
     expect,
-    sync_playwright,
 )
 
 
@@ -172,9 +172,9 @@ def _reference_result(content, package_name):
     return coverage, finding
 
 
-@pytest.mark.explicit_playwright
 def test_it_66_br2_s1_submit_report_and_inspect_first_actionable_result(
     tmp_path,
+    playwright,
 ):
     base = os.environ.get(
         "UAD_IT66_BASE_URL", "http://localhost:4000"
@@ -229,356 +229,356 @@ def test_it_66_br2_s1_submit_report_and_inspect_first_actionable_result(
     expected_coverage, expected_finding = _reference_result(content, upload.name)
 
     try:
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=False)
-            context = browser.new_context()
-            context.set_default_timeout(30000)
-            page = context.new_page()
-            try:
-                health = context.request.get(base + "/health", timeout=10000)
-                assert health.status == 200, "SETUP: application is unavailable."
+        # Pytest owns Playwright; this test owns its browser and context.
+        browser = playwright.chromium.launch(headless=False)
+        context = browser.new_context()
+        context.set_default_timeout(30000)
+        page = context.new_page()
+        try:
+            health = context.request.get(base + "/health", timeout=10000)
+            assert health.status == 200, "SETUP: application is unavailable."
 
-                page.goto(
-                    base + "/login",
+            page.goto(
+                base + "/login",
+                wait_until="domcontentloaded",
+                timeout=30000,
+            )
+            try:
+                page.wait_for_url(
+                    lambda url: urlsplit(url).hostname
+                    == profile["hosted_sign_in_hostname"],
                     wait_until="domcontentloaded",
                     timeout=30000,
                 )
-                try:
-                    page.wait_for_url(
-                        lambda url: urlsplit(url).hostname
-                        == profile["hosted_sign_in_hostname"],
-                        wait_until="domcontentloaded",
-                        timeout=30000,
-                    )
-                    print(
-                        "\nComplete sign-in as the prepared test user in this "
-                        "browser within three minutes. The test will upload "
-                        "the report automatically; do not upload it yourself.",
-                        flush=True,
-                    )
-                    page.wait_for_url(
-                        lambda url: (
-                            urlsplit(url).scheme == origin.scheme
-                            and urlsplit(url).netloc == origin.netloc
-                            and urlsplit(url).path
-                            not in {"/login", "/auth/callback"}
-                        ),
-                        wait_until="domcontentloaded",
-                        timeout=180000,
-                    )
-                except BrowserTimeout:
-                    pytest.fail(
-                        "SETUP: real hosted sign-in did not complete. "
-                        "This is not the scenario's behavioral RED.",
-                        pytrace=False,
-                    )
-
-                identity = _get_json(context, base + "/account/context")
-                assert identity["user_account_id"] == user_id, (
-                    "SETUP: sign in as the prepared test user."
+                print(
+                    "\nComplete sign-in as the prepared test user in this "
+                    "browser within three minutes. The test will upload "
+                    "the report automatically; do not upload it yourself.",
+                    flush=True,
                 )
-                account = next(
-                    (
-                        item
-                        for item in identity["accounts"]
-                        if item["customer_account_id"] == account_id
+                page.wait_for_url(
+                    lambda url: (
+                        urlsplit(url).scheme == origin.scheme
+                        and urlsplit(url).netloc == origin.netloc
+                        and urlsplit(url).path
+                        not in {"/login", "/auth/callback"}
                     ),
-                    None,
-                )
-                assert account and account["can_validate"], (
-                    "SETUP: the test customer must have validation permission."
-                )
-                assert identity["operating_mode"] != "demo"
-
-                before = _cycle_ids(store, account_id)
-                inventory = _get_json(
-                    context, base + "/validation-cycles?" + query
-                )
-                assert {
-                    row["validation_cycle_id"] for row in inventory["cycles"]
-                } == before, "SETUP: API and local store inventories differ."
-
-                posts = []
-
-                def observe(request):
-                    parsed = urlsplit(request.url)
-                    if (
-                        parsed.scheme == origin.scheme
-                        and parsed.netloc == origin.netloc
-                        and parsed.path.rstrip("/") == "/validation-cycles"
-                        and request.method == "POST"
-                    ):
-                        # Retain no headers, cookies, tokens, or request bodies.
-                        posts.append(parsed.path)
-
-                page.on("request", observe)
-                page.goto(
-                    base + "/validation/?" + query,
                     wait_until="domcontentloaded",
+                    timeout=180000,
                 )
-                expect(page.locator("#authenticated-user")).to_have_attribute(
-                    "data-user-account-id", user_id
-                )
-                expect(
-                    page.locator("#selected-customer-account")
-                ).to_have_attribute("data-customer-account-id", account_id)
-                page.get_by_role(
-                    "button", name="New validation cycle", exact=True
-                ).click()
-                chooser = page.get_by_label("Appraisal XML report", exact=True)
-                expect(chooser).to_be_visible()
-                chooser.set_input_files(str(upload))
-                submit = page.get_by_role(
-                    "button", name="Validate Appraisal", exact=True
-                )
-                expect(submit).to_be_enabled()
-                assert _cycle_ids(store, account_id) == before
-                assert not posts, "Preparing an upload must not create a cycle."
-
-                requested_at = datetime.now(timezone.utc)
-
-                def is_submission(response):
-                    parsed = urlsplit(response.url)
-                    return (
-                        parsed.scheme == origin.scheme
-                        and parsed.netloc == origin.netloc
-                        and parsed.path.rstrip("/") == "/validation-cycles"
-                        and response.request.method == "POST"
-                    )
-
-                captured_submissions = []
-
-                def capture_submission(route):
-                    if route.request.method != "POST":
-                        route.continue_()
-                        return
-                    # Forward the actual browser request once, preserving its
-                    # cookies, payload, and idempotency key. Read the real body
-                    # before the page receives it and navigates away.
-                    upstream = route.fetch(timeout=180000, max_redirects=0)
-                    captured_submissions.append(
-                        (upstream.status, upstream.body())
-                    )
-                    route.fulfill(response=upstream)
-
-                def submission_url(url):
-                    parsed = urlsplit(url)
-                    return (
-                        parsed.scheme == origin.scheme
-                        and parsed.netloc == origin.netloc
-                        and parsed.path.rstrip("/") == "/validation-cycles"
-                    )
-
-                page.route(submission_url, capture_submission)
-                try:
-                    with page.expect_response(
-                        is_submission, timeout=180000
-                    ) as response_info:
-                        submit.click()
-                    response = response_info.value
-                finally:
-                    page.unroute(submission_url, capture_submission)
-
-                assert len(captured_submissions) == 1, (
-                    "Exactly one real submission response must be captured."
-                )
-                status, body = captured_submissions[0]
-                assert response.status == status
-                assert status in {201, 202}, (
-                    "The browser's authorized upload must be accepted; "
-                    f"got HTTP {status}."
-                )
-                accepted = json.loads(body)
-                cycle_id = accepted["validation_cycle_id"]
-                assert accepted["customer_account_id"] == account_id
-                assert cycle_id not in before
-                print(f"\nCreated test cycle: {cycle_id}", flush=True)
-
-                result_section = page.locator(
-                    f'[data-validation-cycle-id="{cycle_id}"]'
-                )
-                expect(result_section).to_be_visible(timeout=180000)
-                expect(result_section).to_have_attribute(
-                    "data-cycle-state", "open", timeout=180000
+            except BrowserTimeout:
+                pytest.fail(
+                    "SETUP: real hosted sign-in did not complete. "
+                    "This is not the scenario's behavioral RED.",
+                    pytrace=False,
                 )
 
-                detail = _get_json(
-                    context,
-                    base + "/validation-cycles/" + cycle_id + "?" + query,
-                )
-                observed_at = datetime.now(timezone.utc)
-                cycle = detail["cycle"]
-                assert cycle["validation_cycle_id"] == cycle_id
-                assert cycle["customer_account_id"] == account_id
-                assert cycle["actor_id"] == user_id
-                assert cycle["state"] == "open"
-                assert len(detail["submissions"]) == 1
-                assert len(detail["attempts"]) == 1
+            identity = _get_json(context, base + "/account/context")
+            assert identity["user_account_id"] == user_id, (
+                "SETUP: sign in as the prepared test user."
+            )
+            account = next(
+                (
+                    item
+                    for item in identity["accounts"]
+                    if item["customer_account_id"] == account_id
+                ),
+                None,
+            )
+            assert account and account["can_validate"], (
+                "SETUP: the test customer must have validation permission."
+            )
+            assert identity["operating_mode"] != "demo"
 
-                submission = detail["submissions"][0]
-                attempt = detail["attempts"][0]
-                result = detail["current_result"]
-                assert result is not None, "An actionable result must be saved."
+            before = _cycle_ids(store, account_id)
+            inventory = _get_json(
+                context, base + "/validation-cycles?" + query
+            )
+            assert {
+                row["validation_cycle_id"] for row in inventory["cycles"]
+            } == before, "SETUP: API and local store inventories differ."
 
-                submission_id = submission["validation_submission_id"]
-                attempt_id = attempt["validation_attempt_id"]
-                run_id = result["validation_run_id"]
-                assert all((cycle_id, submission_id, attempt_id, run_id))
-                assert len({cycle_id, submission_id, attempt_id, run_id}) == 4
-                assert submission["validation_cycle_id"] == cycle_id
-                assert submission["integrity_digest"] == digest
-                assert submission["artifact_reference"]
-                assert attempt["validation_cycle_id"] == cycle_id
-                assert attempt["validation_submission_id"] == submission_id
-                assert attempt["state"] == "completed"
-                assert result["validation_cycle_id"] == cycle_id
-                assert result["validation_submission_id"] == submission_id
-                assert result["validation_attempt_id"] == attempt_id
-                assert result["actionable"] is True
-                assert result["passed"] is False
-                assert cycle["current_validation_result_id"] == (
-                    result["validation_result_id"]
-                )
-                assert (
-                    requested_at
-                    <= _timestamp(cycle["created_at"])
-                    <= _timestamp(submission["accepted_at"])
-                    <= _timestamp(attempt["started_at"])
-                    <= _timestamp(result["completed_at"])
-                    <= observed_at
-                )
+            posts = []
 
-                transitions = [
-                    (event.get("previous_state"), event["current_state"])
-                    for event in detail["history"]
-                    if "current_state" in event
-                ]
-                assert transitions == [(None, "pending"), ("pending", "open")]
+            def observe(request):
+                parsed = urlsplit(request.url)
+                if (
+                    parsed.scheme == origin.scheme
+                    and parsed.netloc == origin.netloc
+                    and parsed.path.rstrip("/") == "/validation-cycles"
+                    and request.method == "POST"
+                ):
+                    # Retain no headers, cookies, tokens, or request bodies.
+                    posts.append(parsed.path)
 
-                run = _get_json(
-                    context, base + "/validation-runs/" + run_id
-                )
-                assert run == result["validation_run"]
-                assert run["run_id"] == run_id
-                assert run["package_name"] == upload.name
-                assert run["source_sha256"] == digest
-                assert run["processing_status"] == "completed"
-                assert run["schema"]["well_formed"] is True
-                assert run["coverage"]["complete"] is True
+            page.on("request", observe)
+            page.goto(
+                base + "/validation/?" + query,
+                wait_until="domcontentloaded",
+            )
+            expect(page.locator("#authenticated-user")).to_have_attribute(
+                "data-user-account-id", user_id
+            )
+            expect(
+                page.locator("#selected-customer-account")
+            ).to_have_attribute("data-customer-account-id", account_id)
+            page.get_by_role(
+                "button", name="New validation cycle", exact=True
+            ).click()
+            chooser = page.get_by_label("Appraisal XML report", exact=True)
+            expect(chooser).to_be_visible()
+            chooser.set_input_files(str(upload))
+            submit = page.get_by_role(
+                "button", name="Validate Appraisal", exact=True
+            )
+            expect(submit).to_be_enabled()
+            assert _cycle_ids(store, account_id) == before
+            assert not posts, "Preparing an upload must not create a cycle."
 
-                for field in ("schema", "constraint_sets", "evaluation_scope"):
-                    assert result[field] == expected_coverage[field]
-                assert run["schema"]["sha256"] == result["schema"]["sha256"]
-                assert run["schema"]["schema_version"] == (
-                    result["schema"]["version"]
-                )
-                coverage = result["constraint_sets"][0]
-                assert run["coverage"]["constraint_set"]["sha256"] == (
-                    coverage["source_sha256"]
-                )
-                assert sorted(set(run["coverage"]["evaluated_rule_ids"])) == (
-                    coverage["evaluated_rule_ids"]
+            requested_at = datetime.now(timezone.utc)
+
+            def is_submission(response):
+                parsed = urlsplit(response.url)
+                return (
+                    parsed.scheme == origin.scheme
+                    and parsed.netloc == origin.netloc
+                    and parsed.path.rstrip("/") == "/validation-cycles"
+                    and response.request.method == "POST"
                 )
 
-                matches = [
-                    finding
-                    for finding in run["findings"]
-                    if finding.get("rule_id") == RULE_ID
-                    and finding.get("row_id") == ROW_ID
-                ]
-                assert len(matches) == 1
-                finding = matches[0]
-                assert _finding_signature(finding) == (
-                    _finding_signature(expected_finding)
-                )
-                assert finding in result["findings"]
+            captured_submissions = []
 
-                expect(result_section).to_contain_text(cycle_id)
-                expect(result_section).to_contain_text(submission_id)
-                expect(result_section).to_contain_text(attempt_id)
-                expect(result_section).to_contain_text(run_id)
-                visible_finding = result_section.locator("li").filter(
-                    has=page.get_by_text(RULE_ID, exact=True)
+            def capture_submission(route):
+                if route.request.method != "POST":
+                    route.continue_()
+                    return
+                # Forward the actual browser request once, preserving its
+                # cookies, payload, and idempotency key. Read the real body
+                # before the page receives it and navigates away.
+                upstream = route.fetch(timeout=180000, max_redirects=0)
+                captured_submissions.append(
+                    (upstream.status, upstream.body())
                 )
-                expect(visible_finding).to_have_count(1)
-                expect(visible_finding).to_be_visible()
-                expect(visible_finding).to_contain_text(finding["finding"])
-                expect(visible_finding).to_contain_text(
-                    finding["data_location"]
+                route.fulfill(response=upstream)
+
+            def submission_url(url):
+                parsed = urlsplit(url)
+                return (
+                    parsed.scheme == origin.scheme
+                    and parsed.netloc == origin.netloc
+                    and parsed.path.rstrip("/") == "/validation-cycles"
+                )
+
+            page.route(submission_url, capture_submission)
+            try:
+                with page.expect_response(
+                    is_submission, timeout=180000
+                ) as response_info:
+                    submit.click()
+                response = response_info.value
+            finally:
+                page.unroute(submission_url, capture_submission)
+
+            assert len(captured_submissions) == 1, (
+                "Exactly one real submission response must be captured."
+            )
+            status, body = captured_submissions[0]
+            assert response.status == status
+            assert status in {201, 202}, (
+                "The browser's authorized upload must be accepted; "
+                f"got HTTP {status}."
+            )
+            accepted = json.loads(body)
+            cycle_id = accepted["validation_cycle_id"]
+            assert accepted["customer_account_id"] == account_id
+            assert cycle_id not in before
+            print(f"\nCreated test cycle: {cycle_id}", flush=True)
+
+            result_section = page.locator(
+                f'[data-validation-cycle-id="{cycle_id}"]'
+            )
+            expect(result_section).to_be_visible(timeout=180000)
+            expect(result_section).to_have_attribute(
+                "data-cycle-state", "open", timeout=180000
+            )
+
+            detail = _get_json(
+                context,
+                base + "/validation-cycles/" + cycle_id + "?" + query,
+            )
+            observed_at = datetime.now(timezone.utc)
+            cycle = detail["cycle"]
+            assert cycle["validation_cycle_id"] == cycle_id
+            assert cycle["customer_account_id"] == account_id
+            assert cycle["actor_id"] == user_id
+            assert cycle["state"] == "open"
+            assert len(detail["submissions"]) == 1
+            assert len(detail["attempts"]) == 1
+
+            submission = detail["submissions"][0]
+            attempt = detail["attempts"][0]
+            result = detail["current_result"]
+            assert result is not None, "An actionable result must be saved."
+
+            submission_id = submission["validation_submission_id"]
+            attempt_id = attempt["validation_attempt_id"]
+            run_id = result["validation_run_id"]
+            assert all((cycle_id, submission_id, attempt_id, run_id))
+            assert len({cycle_id, submission_id, attempt_id, run_id}) == 4
+            assert submission["validation_cycle_id"] == cycle_id
+            assert submission["integrity_digest"] == digest
+            assert submission["artifact_reference"]
+            assert attempt["validation_cycle_id"] == cycle_id
+            assert attempt["validation_submission_id"] == submission_id
+            assert attempt["state"] == "completed"
+            assert result["validation_cycle_id"] == cycle_id
+            assert result["validation_submission_id"] == submission_id
+            assert result["validation_attempt_id"] == attempt_id
+            assert result["actionable"] is True
+            assert result["passed"] is False
+            assert cycle["current_validation_result_id"] == (
+                result["validation_result_id"]
+            )
+            assert (
+                requested_at
+                <= _timestamp(cycle["created_at"])
+                <= _timestamp(submission["accepted_at"])
+                <= _timestamp(attempt["started_at"])
+                <= _timestamp(result["completed_at"])
+                <= observed_at
+            )
+
+            transitions = [
+                (event.get("previous_state"), event["current_state"])
+                for event in detail["history"]
+                if "current_state" in event
+            ]
+            assert transitions == [(None, "pending"), ("pending", "open")]
+
+            run = _get_json(
+                context, base + "/validation-runs/" + run_id
+            )
+            assert run == result["validation_run"]
+            assert run["run_id"] == run_id
+            assert run["package_name"] == upload.name
+            assert run["source_sha256"] == digest
+            assert run["processing_status"] == "completed"
+            assert run["schema"]["well_formed"] is True
+            assert run["coverage"]["complete"] is True
+
+            for field in ("schema", "constraint_sets", "evaluation_scope"):
+                assert result[field] == expected_coverage[field]
+            assert run["schema"]["sha256"] == result["schema"]["sha256"]
+            assert run["schema"]["schema_version"] == (
+                result["schema"]["version"]
+            )
+            coverage = result["constraint_sets"][0]
+            assert run["coverage"]["constraint_set"]["sha256"] == (
+                coverage["source_sha256"]
+            )
+            assert sorted(set(run["coverage"]["evaluated_rule_ids"])) == (
+                coverage["evaluated_rule_ids"]
+            )
+
+            matches = [
+                finding
+                for finding in run["findings"]
+                if finding.get("rule_id") == RULE_ID
+                and finding.get("row_id") == ROW_ID
+            ]
+            assert len(matches) == 1
+            finding = matches[0]
+            assert _finding_signature(finding) == (
+                _finding_signature(expected_finding)
+            )
+            assert finding in result["findings"]
+
+            expect(result_section).to_contain_text(cycle_id)
+            expect(result_section).to_contain_text(submission_id)
+            expect(result_section).to_contain_text(attempt_id)
+            expect(result_section).to_contain_text(run_id)
+            visible_finding = result_section.locator("li").filter(
+                has=page.get_by_text(RULE_ID, exact=True)
+            )
+            expect(visible_finding).to_have_count(1)
+            expect(visible_finding).to_be_visible()
+            expect(visible_finding).to_contain_text(finding["finding"])
+            expect(visible_finding).to_contain_text(
+                finding["data_location"]
+            )
+            expect(result_section).to_contain_text(
+                result["schema"]["version"]
+            )
+            for constraint_set in result["constraint_sets"]:
+                expect(result_section).to_contain_text(
+                    constraint_set["constraint_set_id"]
                 )
                 expect(result_section).to_contain_text(
-                    result["schema"]["version"]
+                    constraint_set["version"]
                 )
-                for constraint_set in result["constraint_sets"]:
-                    expect(result_section).to_contain_text(
-                        constraint_set["constraint_set_id"]
-                    )
-                    expect(result_section).to_contain_text(
-                        constraint_set["version"]
-                    )
 
-                events = detail["credit_lifecycle_events"]
-                assert len(events) == 1
-                event = events[0]
-                assert event["event_type"] == (
-                    "billable_validation_service_delivered"
-                )
-                assert event["validation_cycle_id"] == cycle_id
-                assert event["validation_result_id"] == (
-                    result["validation_result_id"]
-                )
-                assert event["billable_validation_service_delivered"] is True
-                assert cycle["billable_validation_service_delivered"] is True
-                assert event["previous_state"] == "pending"
-                assert event["current_state"] == "open"
+            events = detail["credit_lifecycle_events"]
+            assert len(events) == 1
+            event = events[0]
+            assert event["event_type"] == (
+                "billable_validation_service_delivered"
+            )
+            assert event["validation_cycle_id"] == cycle_id
+            assert event["validation_result_id"] == (
+                result["validation_result_id"]
+            )
+            assert event["billable_validation_service_delivered"] is True
+            assert cycle["billable_validation_service_delivered"] is True
+            assert event["previous_state"] == "pending"
+            assert event["current_state"] == "open"
 
-                # Independently inspect the running application's durable store.
-                with _read_db(store) as db:
-                    retained = db.execute(
-                        "SELECT document,content FROM cv_submissions "
-                        "WHERE cycle_id=?",
+            # Independently inspect the running application's durable store.
+            with _read_db(store) as db:
+                retained = db.execute(
+                    "SELECT document,content FROM cv_submissions "
+                    "WHERE cycle_id=?",
+                    (cycle_id,),
+                ).fetchall()
+                assert len(retained) == 1
+                assert json.loads(retained[0][0]) == submission
+                assert bytes(retained[0][1]) == content
+
+                for table, expected in (
+                    ("cv_cycles", cycle),
+                    ("cv_attempts", attempt),
+                    ("cv_results", result),
+                ):
+                    rows = db.execute(
+                        f"SELECT document FROM {table} WHERE cycle_id=?",
                         (cycle_id,),
                     ).fetchall()
-                    assert len(retained) == 1
-                    assert json.loads(retained[0][0]) == submission
-                    assert bytes(retained[0][1]) == content
+                    assert len(rows) == 1
+                    assert json.loads(rows[0][0]) == expected
 
-                    for table, expected in (
-                        ("cv_cycles", cycle),
-                        ("cv_attempts", attempt),
-                        ("cv_results", result),
-                    ):
-                        rows = db.execute(
-                            f"SELECT document FROM {table} WHERE cycle_id=?",
-                            (cycle_id,),
-                        ).fetchall()
-                        assert len(rows) == 1
-                        assert json.loads(rows[0][0]) == expected
+                persisted_events = [
+                    (kind, json.loads(document))
+                    for kind, document in db.execute(
+                        "SELECT kind,document FROM cv_events "
+                        "WHERE cycle_id=? ORDER BY event_id",
+                        (cycle_id,),
+                    )
+                ]
+                assert [
+                    value for kind, value in persisted_events
+                    if kind == "history"
+                ] == detail["history"]
+                assert [
+                    value for kind, value in persisted_events
+                    if kind == "credit"
+                ] == events
 
-                    persisted_events = [
-                        (kind, json.loads(document))
-                        for kind, document in db.execute(
-                            "SELECT kind,document FROM cv_events "
-                            "WHERE cycle_id=? ORDER BY event_id",
-                            (cycle_id,),
-                        )
-                    ]
-                    assert [
-                        value for kind, value in persisted_events
-                        if kind == "history"
-                    ] == detail["history"]
-                    assert [
-                        value for kind, value in persisted_events
-                        if kind == "credit"
-                    ] == events
-
-                assert _cycle_ids(store, account_id) == before | {cycle_id}
-                assert len(posts) == 1, (
-                    "One browser submission must issue one creation request."
-                )
-            finally:
-                context.close()
-                browser.close()
+            assert _cycle_ids(store, account_id) == before | {cycle_id}
+            assert len(posts) == 1, (
+                "One browser submission must issue one creation request."
+            )
+        finally:
+            context.close()
+            browser.close()
     finally:
         assert upload.read_bytes() == content, "The uploaded file changed."
         assert SOURCE.read_bytes() == original_source, (

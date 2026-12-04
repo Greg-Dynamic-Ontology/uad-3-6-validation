@@ -103,9 +103,8 @@ def _snapshot(store, account_id):
 
 
 @pytest.mark.explicit_playwright
-def test_it_75_r2_s4_repeat_sign_out_without_valid_local_session():
+def test_it_75_r2_s4_repeat_sign_out_without_valid_local_session(playwright):
     from playwright.sync_api import Error as BrowserError
-    from playwright.sync_api import sync_playwright
 
     base = os.getenv(
         "UAD_IT75_BASE_URL",
@@ -164,139 +163,139 @@ def test_it_75_r2_s4_repeat_sign_out_without_valid_local_session():
 
     phase = "SETUP: opening the public signed-out page"
 
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
-        context = browser.new_context()
-        page = context.new_page()
-        page.set_default_timeout(10000)
-        try:
-            response = page.goto(
-                base + "/signed-out",
-                wait_until="domcontentloaded",
-                timeout=30000,
-            )
-            _require(
-                response is not None and response.status == 200,
-                "SETUP BLOCKED: the previously completed public signed-out "
-                "page must be available on the running server.",
-            )
+    # Pytest owns Playwright; this test owns its browser and context.
+    browser = playwright.chromium.launch(headless=True)
+    context = browser.new_context()
+    page = context.new_page()
+    page.set_default_timeout(10000)
+    try:
+        response = page.goto(
+            base + "/signed-out",
+            wait_until="domcontentloaded",
+            timeout=30000,
+        )
+        _require(
+            response is not None and response.status == 200,
+            "SETUP BLOCKED: the previously completed public signed-out "
+            "page must be available on the running server.",
+        )
 
-            # Deliberately malformed test data, never a real session or identity.
-            context.add_cookies(
-                [{
-                    "name": SESSION_COOKIE,
-                    "value": "it75r2s4-deliberately-invalid-session",
-                    "url": base + "/",
-                    "httpOnly": True,
-                    "sameSite": "Lax",
-                }]
-            )
+        # Deliberately malformed test data, never a real session or identity.
+        context.add_cookies(
+            [{
+                "name": SESSION_COOKIE,
+                "value": "it75r2s4-deliberately-invalid-session",
+                "url": base + "/",
+                "httpOnly": True,
+                "sameSite": "Lax",
+            }]
+        )
 
-            for attempt in (1, 2):
-                phase = f"IT-75R2S4: sign-out attempt {attempt}"
+        for attempt in (1, 2):
+            phase = f"IT-75R2S4: sign-out attempt {attempt}"
 
-                if attempt == 2:
-                    _require(
-                        not any(
-                            cookie["name"] == SESSION_COOKIE
-                            for cookie in context.cookies(base + "/")
-                        ),
-                        "The repeated request must start without a session cookie.",
-                    )
-
-                # Matches the existing IT-75 same-origin POST contract.
-                # The browser context's request client shares its cookie jar.
-                result = context.request.post(
-                    base + "/logout",
-                    headers={
-                        "Origin": base,
-                        "Referer": base + "/signed-out",
-                    },
-                    max_redirects=0,
-                    timeout=30000,
-                )
-                _require(
-                    result.status in {302, 303},
-                    "IT-75R2S4 requires permitted POST /logout without a valid "
-                    "session to return the visitor to /signed-out; "
-                    f"attempt {attempt} returned HTTP {result.status}.",
-                )
-
-                destination = urljoin(
-                    base + "/logout", result.headers.get("location", "")
-                )
-                parsed = urlsplit(destination)
-                _require(
-                    is_local(destination)
-                    and parsed.path == "/signed-out"
-                    and not parsed.query
-                    and not parsed.fragment,
-                    "Sign-out without a valid local session must return directly "
-                    "to the public signed-out page without identity parameters.",
-                )
+            if attempt == 2:
                 _require(
                     not any(
                         cookie["name"] == SESSION_COOKIE
                         for cookie in context.cookies(base + "/")
                     ),
-                    "IT-75R2S4 requires the unusable local session cookie "
-                    "to be removed.",
+                    "The repeated request must start without a session cookie.",
                 )
 
-                response = page.goto(
-                    destination,
-                    wait_until="domcontentloaded",
-                    timeout=30000,
-                )
-                _require(
-                    response is not None
-                    and response.status == 200
-                    and is_local(page.url)
-                    and urlsplit(page.url).path == "/signed-out",
-                    "The visitor must reach /signed-out without signing in.",
-                )
-
-                body = page.locator("body").inner_text()
-                _require(
-                    page.locator(
-                        "#authenticated-user, #selected-customer-account, "
-                        "[data-user-account-id], [data-customer-account-id]"
-                    ).count() == 0,
-                    "The public return page must not display former user "
-                    "or customer-account context.",
-                )
-                _require(
-                    all(
-                        profile[key] not in page.content()
-                        for key in ("user_account_id", "customer_account_id")
-                    ),
-                    "The public return page must not disclose the prepared "
-                    "user or customer-account identifiers.",
-                )
-                _require(
-                    not re.search(
-                        r"\b(?:revoked|terminated|ended)\b",
-                        body,
-                        re.IGNORECASE,
-                    ),
-                    "Without an identified WorkOS session, the return page "
-                    "must not claim session revocation or termination.",
-                )
-
-                # Check immediately after each attempt, not just after both.
-                _require(
-                    _snapshot(store, account_id) == before,
-                    "IT-75R2S4 requires the prepared account, memberships, "
-                    "credits, validation work and history to remain unchanged.",
-                )
-
-        except BrowserError:
-            pytest.fail(
-                phase + " could not complete. Check that the test server "
-                "is running. Browser details are withheld to avoid exposing "
-                "authentication URLs.",
-                pytrace=False,
+            # Matches the existing IT-75 same-origin POST contract.
+            # The browser context's request client shares its cookie jar.
+            result = context.request.post(
+                base + "/logout",
+                headers={
+                    "Origin": base,
+                    "Referer": base + "/signed-out",
+                },
+                max_redirects=0,
+                timeout=30000,
             )
-        finally:
-            context.close()
-            browser.close()
+            _require(
+                result.status in {302, 303},
+                "IT-75R2S4 requires permitted POST /logout without a valid "
+                "session to return the visitor to /signed-out; "
+                f"attempt {attempt} returned HTTP {result.status}.",
+            )
+
+            destination = urljoin(
+                base + "/logout", result.headers.get("location", "")
+            )
+            parsed = urlsplit(destination)
+            _require(
+                is_local(destination)
+                and parsed.path == "/signed-out"
+                and not parsed.query
+                and not parsed.fragment,
+                "Sign-out without a valid local session must return directly "
+                "to the public signed-out page without identity parameters.",
+            )
+            _require(
+                not any(
+                    cookie["name"] == SESSION_COOKIE
+                    for cookie in context.cookies(base + "/")
+                ),
+                "IT-75R2S4 requires the unusable local session cookie "
+                "to be removed.",
+            )
+
+            response = page.goto(
+                destination,
+                wait_until="domcontentloaded",
+                timeout=30000,
+            )
+            _require(
+                response is not None
+                and response.status == 200
+                and is_local(page.url)
+                and urlsplit(page.url).path == "/signed-out",
+                "The visitor must reach /signed-out without signing in.",
+            )
+
+            body = page.locator("body").inner_text()
+            _require(
+                page.locator(
+                    "#authenticated-user, #selected-customer-account, "
+                    "[data-user-account-id], [data-customer-account-id]"
+                ).count() == 0,
+                "The public return page must not display former user "
+                "or customer-account context.",
+            )
+            _require(
+                all(
+                    profile[key] not in page.content()
+                    for key in ("user_account_id", "customer_account_id")
+                ),
+                "The public return page must not disclose the prepared "
+                "user or customer-account identifiers.",
+            )
+            _require(
+                not re.search(
+                    r"\b(?:revoked|terminated|ended)\b",
+                    body,
+                    re.IGNORECASE,
+                ),
+                "Without an identified WorkOS session, the return page "
+                "must not claim session revocation or termination.",
+            )
+
+            # Check immediately after each attempt, not just after both.
+            _require(
+                _snapshot(store, account_id) == before,
+                "IT-75R2S4 requires the prepared account, memberships, "
+                "credits, validation work and history to remain unchanged.",
+            )
+
+    except BrowserError:
+        pytest.fail(
+            phase + " could not complete. Check that the test server "
+            "is running. Browser details are withheld to avoid exposing "
+            "authentication URLs.",
+            pytrace=False,
+        )
+    finally:
+        context.close()
+        browser.close()

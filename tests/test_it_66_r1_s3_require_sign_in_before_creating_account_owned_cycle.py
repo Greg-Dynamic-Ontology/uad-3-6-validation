@@ -37,8 +37,8 @@ def _counts(store):
 
 
 @pytest.mark.explicit_playwright
-def test_it_66_r1_s3_require_sign_in_before_creating_account_owned_cycle():
-    from playwright.sync_api import sync_playwright, expect
+def test_it_66_r1_s3_require_sign_in_before_creating_account_owned_cycle(playwright):
+    from playwright.sync_api import expect
 
     base = os.environ.get("UAD_IT66_BASE_URL", "http://localhost:4000").rstrip("/")
     profile_path = Path(os.environ.get(
@@ -66,56 +66,56 @@ def test_it_66_r1_s3_require_sign_in_before_creating_account_owned_cycle():
     writes = []
     origin = urlsplit(base)
 
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=False)
-        context = browser.new_context()
-        page = context.new_page()
+    # Pytest owns Playwright; this test owns its browser and context.
+    browser = playwright.chromium.launch(headless=False)
+    context = browser.new_context()
+    page = context.new_page()
 
-        def observe(request):
-            parsed = urlsplit(request.url)
-            if parsed.netloc == origin.netloc and request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-                writes.append((request.method, parsed.path))
+    def observe(request):
+        parsed = urlsplit(request.url)
+        if parsed.netloc == origin.netloc and request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            writes.append((request.method, parsed.path))
 
-        page.on("request", observe)
-        try:
-            # A bookmarked/account-specific new-cycle entry must not acquire
-            # authority merely from its customer_account_id query parameter.
-            response = page.goto(
-                base + "/validation/?" + urlencode({"customer_account_id": account_id}),
-                wait_until="domcontentloaded", timeout=30000,
-            )
-            assert response is not None and response.status == 401, (
-                "Unsigned-in account-cycle entry must require authentication."
-            )
-            expect(page.get_by_role(
-                "heading", name="Sign in for account validation", exact=True,
-            )).to_be_visible()
-            sign_in = page.get_by_role("link", name="Sign in", exact=True)
-            expect(sign_in).to_be_visible()
-            expect(sign_in).to_have_attribute("href", "/login")
-            expect(page.get_by_role("button", name="New validation cycle", exact=True)).to_have_count(0)
-            expect(page.locator("#authenticated-user")).to_have_count(0)
-            expect(page.locator("#selected-customer-account")).to_have_count(0)
-            content = page.content()
-            for protected in (
-                profile["user_account_id"], profile["customer_account_label"],
-                account_id, *cycle_ids,
-            ):
-                assert protected not in content, "The authentication challenge disclosed customer details."
-            assert not writes, "An unsigned-in entry request must not initiate a write."
-            assert _counts(store) == before, (
-                "Unsigned-in entry must not create account cycles or submissions, or debit credits."
-            )
+    page.on("request", observe)
+    try:
+        # A bookmarked/account-specific new-cycle entry must not acquire
+        # authority merely from its customer_account_id query parameter.
+        response = page.goto(
+            base + "/validation/?" + urlencode({"customer_account_id": account_id}),
+            wait_until="domcontentloaded", timeout=30000,
+        )
+        assert response is not None and response.status == 401, (
+            "Unsigned-in account-cycle entry must require authentication."
+        )
+        expect(page.get_by_role(
+            "heading", name="Sign in for account validation", exact=True,
+        )).to_be_visible()
+        sign_in = page.get_by_role("link", name="Sign in", exact=True)
+        expect(sign_in).to_be_visible()
+        expect(sign_in).to_have_attribute("href", "/login")
+        expect(page.get_by_role("button", name="New validation cycle", exact=True)).to_have_count(0)
+        expect(page.locator("#authenticated-user")).to_have_count(0)
+        expect(page.locator("#selected-customer-account")).to_have_count(0)
+        content = page.content()
+        for protected in (
+            profile["user_account_id"], profile["customer_account_label"],
+            account_id, *cycle_ids,
+        ):
+            assert protected not in content, "The authentication challenge disclosed customer details."
+        assert not writes, "An unsigned-in entry request must not initiate a write."
+        assert _counts(store) == before, (
+            "Unsigned-in entry must not create account cycles or submissions, or debit credits."
+        )
 
-            # Follow the actual application sign-in link; do not authenticate.
-            # Completing authentication belongs to R1S1.
-            sign_in.click()
-            page.wait_for_url(
-                lambda url: urlsplit(url).hostname == profile["hosted_sign_in_hostname"],
-                wait_until="domcontentloaded", timeout=30000,
-            )
-            assert _counts(store) == before
-            assert not writes, "Starting hosted sign-in must not create a customer cycle."
-        finally:
-            context.close()
-            browser.close()
+        # Follow the actual application sign-in link; do not authenticate.
+        # Completing authentication belongs to R1S1.
+        sign_in.click()
+        page.wait_for_url(
+            lambda url: urlsplit(url).hostname == profile["hosted_sign_in_hostname"],
+            wait_until="domcontentloaded", timeout=30000,
+        )
+        assert _counts(store) == before
+        assert not writes, "Starting hosted sign-in must not create a customer cycle."
+    finally:
+        context.close()
+        browser.close()

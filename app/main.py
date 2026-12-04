@@ -1,4 +1,13 @@
+import json
 import logging
+from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
+from urllib.error import HTTPError, URLError
+from http.client import HTTPException as HttpProtocolError
+from urllib.request import Request as HttpRequest
+
+from rdflib import Graph, Namespace, RDF
+from app.adapters import customer_rdf_store
 import os
 import re
 import traceback
@@ -68,7 +77,115 @@ def _user_account_response(
     }
 
 
+def _graphdb_http_failure_category(status: int) -> str:
+    if status == 401:
+        return "authentication failed"
+    if status == 403:
+        return "access denied"
+    if 500 <= status <= 599:
+        return "service unavailable"
+    return "unexpected response"
+
+
+def verify_graphdb_availability(configuration_file: Path) -> None:
+    """Verify the deployment's graph service once, without exposing raw errors."""
+    cfg = Namespace("https://dynamicontology.com/uad36/configuration#")
+    try:
+        graph = Graph().parse(configuration_file, format="turtle")
+    except Exception:
+        raise RuntimeError(
+            "GraphDB startup configuration is unreadable or invalid Turtle. "
+            "Check startup_configuration_file."
+        ) from None
+    configurations = list(graph.subjects(RDF.type, cfg.ApplicationConfiguration))
+    if len(configurations) != 1:
+        raise RuntimeError("Expected exactly one active application configuration.")
+    endpoints = list(graph.objects(configurations[0], cfg.graphdbEndpoint))
+    if len(endpoints) != 1:
+        raise RuntimeError(
+            "Expected exactly one configured GraphDB endpoint. "
+            "Set cfg:graphdbEndpoint in the startup configuration."
+        )
+    endpoint = str(endpoints[0]).rstrip("/")
+    try:
+        parsed = urlsplit(endpoint)
+        valid = (
+            parsed.scheme in {"http", "https"}
+            and bool(parsed.hostname)
+            and not parsed.query and not parsed.fragment
+            and parsed.username is None and parsed.password is None
+            and not any(ord(character) <= 32 or ord(character) == 127 for character in endpoint)
+        )
+        # Accessing port also validates malformed/out-of-range port numbers.
+        parsed.port
+    except ValueError:
+        valid = False
+    if not valid:
+        raise RuntimeError(
+            "Invalid GraphDB service endpoint. Use an HTTP(S) service URL "
+            "without credentials, query parameters, or fragments."
+        ) from None
+
+    request = HttpRequest(
+        endpoint + "/repositories",
+        headers={"Accept": "application/sparql-results+json"},
+        method="GET",
+    )
+    category = None
+    try:
+        with customer_rdf_store.urlopen(request, timeout=5) as response:
+            if response.status != 200:
+                category = _graphdb_http_failure_category(response.status)
+            else:
+                payload = json.loads(response.read())
+                valid_payload = (
+                    isinstance(payload, dict)
+                    and isinstance(payload.get("head"), dict)
+                    and isinstance(payload["head"].get("vars"), list)
+                    and "id" in payload["head"]["vars"]
+                    and isinstance(payload.get("results"), dict)
+                    and isinstance(payload["results"].get("bindings"), list)
+                )
+                if not valid_payload:
+                    category = "unexpected response"
+    except HTTPError as error:
+        category = _graphdb_http_failure_category(error.code)
+        error.close()
+    except TimeoutError:
+        category = "timeout"
+    except URLError as error:
+        category = "timeout" if isinstance(error.reason, TimeoutError) else "connection failed"
+    except (ConnectionError, OSError):
+        category = "connection failed"
+    except (ValueError, HttpProtocolError):
+        category = "unexpected response"
+
+    if category is not None:
+        # Fixed category and validated endpoint only. Never include server
+        # bodies, HTTP reason text, credentials, or a chained transport error.
+        raise RuntimeError(
+            f"GraphDB availability check failed at {endpoint}: {category}. "
+            "Startup stopped; correct the service or access configuration and restart UAD."
+        ) from None
+    logging.getLogger("uvicorn.error").info("GraphDB availability verified.")
+
+
+@asynccontextmanager
+async def application_lifespan(application: FastAPI):
+    verify_graphdb_availability(application.state.startup_configuration_file)
+    async with _existing_lifespan(application):
+        yield
+
+
 app = FastAPI(title=settings.app_name, version="0.1.0")
+_existing_lifespan = app.router.lifespan_context
+app.router.lifespan_context = application_lifespan
+# Deployment dependencies and workbook selection have separate configuration
+# references. Both start with the selected environment, but selecting a
+# workbook registry must not replace the deployment's GraphDB configuration.
+# A custom deployment must explicitly set startup_configuration_file before
+# entering the lifespan. Missing or invalid startup settings still fail closed.
+app.state.startup_configuration_file = ACTIVE_CONFIGURATION_FILE
 app.state.configuration_file = ACTIVE_CONFIGURATION_FILE
 app.state.workos_identity_account_links: dict[str, str] = {}
 app.state.user_accounts: dict[str, UserAccount] = {}
