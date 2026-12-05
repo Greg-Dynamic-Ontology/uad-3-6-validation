@@ -13,7 +13,7 @@ if not exist "regression_phase_runner.py" (
 echo Phase 1 - unattended tests after this setup prompt.
 echo Keep UAD running in Local and GraphDB available.
 echo Run both phases sequentially in Local (3). Do not run other tests concurrently.
-echo This starts a new partition manifest and replaces regression-phase-1.log.
+echo This starts regression-partition.ttl and replaces regression-phase-1.log.
 echo Use credential set 1: mSecure WorkOS - UAD 3.6 / WORKOS_CLIENT_ID.
 set "WORKOS_CLIENT_ID="
 set /p "WORKOS_CLIENT_ID=WorkOS test Client ID, matching the UAD server: "

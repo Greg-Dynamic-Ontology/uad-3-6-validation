@@ -9,16 +9,19 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import hashlib
-import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 from uuid import uuid4
 
+from rdflib import BNode, Graph, Literal, Namespace, RDF, URIRef, XSD
+from rdflib.collection import Collection
+
 
 ROOT = Path(__file__).resolve().parent
-MANIFEST = ROOT / "regression-partition.json"
+MANIFEST = ROOT / "regression-partition.ttl"
+REG = Namespace("https://dynamicontology.com/uad36/regression#")
 INTERACTIVE_FILES = {
     "tests/test_it_66_br2_s1_submit_report_and_inspect_first_actionable_result.py",
     "tests/test_it_66_r1_s1_reach_account_validation_after_sign_in.py",
@@ -39,9 +42,165 @@ def source_fingerprint():
 
 
 def save_manifest(document):
-    temporary = MANIFEST.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    """Persist queryable RDF relationships, never JSON embedded in literals."""
+    graph = Graph()
+    graph.bind("reg", REG)
+    graph.bind("xsd", XSD)
+    run = URIRef("urn:uad:regression:run:" + document["run_id"])
+    graph.add((run, RDF.type, REG.RegressionRun))
+    graph.add((run, REG.formatVersion, Literal(1)))
+    graph.add((run, REG.runId, Literal(document["run_id"])))
+
+    def test_node(nodeid):
+        node = URIRef("urn:uad:regression:test:" + hashlib.sha256(nodeid.encode("utf-8")).hexdigest())
+        graph.add((node, RDF.type, REG.TestCase))
+        graph.add((node, REG.nodeId, Literal(nodeid)))
+        return node
+
+    def sequence(subject, predicate, ids):
+        # Lists retain order AND repeated executions; RDF set semantics must
+        # not silently collapse duplicates before Counter checks see them.
+        head = BNode() if ids else RDF.nil
+        if ids:
+            Collection(graph, head, [test_node(nodeid) for nodeid in ids])
+        graph.add((subject, predicate, head))
+
+    plan = document["plan"]
+    sequence(run, REG.eligibleTests, plan["eligible"])
+    sequence(run, REG.policyExcludedTests, plan["policy_excluded"])
+    for path, digest in sorted(plan["source_fingerprint"].items()):
+        node = BNode()
+        graph.add((run, REG.sourceFingerprint, node))
+        graph.add((node, RDF.type, REG.SourceFingerprint))
+        graph.add((node, REG.relativePath, Literal(path)))
+        graph.add((node, REG.sha256, Literal(digest)))
+    for number in (1, 2):
+        phase = URIRef(str(run) + f":phase:{number}")
+        graph.add((run, REG.phase, phase))
+        graph.add((phase, RDF.type, REG.RegressionPhase))
+        graph.add((phase, REG.phaseNumber, Literal(number)))
+        sequence(phase, REG.selectedTests, plan[f"phase{number}"])
+        result = document["results"].get(str(number))
+        if result is None:
+            continue
+        node = BNode()
+        graph.add((phase, REG.result, node))
+        graph.add((node, RDF.type, REG.PhaseResult))
+        graph.add((node, REG.complete, Literal(result["complete"])))
+        if "status" in result:
+            graph.add((node, REG.status, Literal(result["status"])))
+        if "exit_code" in result:
+            graph.add((node, REG.exitCode, Literal(result["exit_code"])))
+        for key, predicate in (("started", REG.startedTests), ("finished", REG.finishedTests)):
+            if key in result:
+                sequence(node, predicate, result[key])
+        if "outcomes" in result:
+            # An explicit container distinguishes an empty outcome map from
+            # an execution that has not yet produced a result.
+            summary = BNode()
+            graph.add((node, REG.outcomeSummary, summary))
+            graph.add((summary, RDF.type, REG.OutcomeSummary))
+            for label, count in sorted(result["outcomes"].items()):
+                outcome = BNode()
+                graph.add((summary, REG.outcome, outcome))
+                graph.add((outcome, REG.label, Literal(label)))
+                graph.add((outcome, REG["count"], Literal(count)))
+    temporary = MANIFEST.with_suffix(".ttl.tmp")
+    graph.serialize(destination=str(temporary), format="turtle", encoding="utf-8")
     temporary.replace(MANIFEST)
+
+
+def load_manifest():
+    """Read our RDF vocabulary, rejecting ambiguous or malformed records."""
+    graph = Graph()
+    try:
+        graph.parse(MANIFEST, format="turtle")
+    except Exception:
+        raise ValueError("Missing or invalid Turtle manifest.") from None
+
+    def one(subject, predicate):
+        values = list(graph.objects(subject, predicate))
+        if len(values) != 1:
+            raise ValueError("Manifest property must have exactly one value.")
+        return values[0]
+
+    def value(subject, predicate, expected):
+        term = one(subject, predicate)
+        if not isinstance(term, Literal):
+            raise ValueError("Expected an RDF literal.")
+        decoded = term.toPython()
+        if type(decoded) is not expected:
+            raise ValueError("Incorrect RDF literal type.")
+        return decoded
+
+    def sequence(subject, predicate):
+        head = one(subject, predicate)
+        seen = set()
+        ids = []
+        while head != RDF.nil:
+            if head in seen:
+                raise ValueError("Cyclic RDF list.")
+            seen.add(head)
+            test = one(head, RDF.first)
+            ids.append(value(test, REG.nodeId, str))
+            head = one(head, RDF.rest)
+        return ids
+
+    runs = list(graph.subjects(RDF.type, REG.RegressionRun))
+    if len(runs) != 1:
+        raise ValueError("Expected exactly one regression run.")
+    run = runs[0]
+    if value(run, REG.formatVersion, int) != 1:
+        raise ValueError("Unsupported RDF manifest version.")
+    document = {"run_id": value(run, REG.runId, str), "plan": {}, "results": {}}
+    plan = document["plan"]
+    plan["eligible"] = sequence(run, REG.eligibleTests)
+    plan["policy_excluded"] = sequence(run, REG.policyExcludedTests)
+    plan["source_fingerprint"] = {}
+    for node in graph.objects(run, REG.sourceFingerprint):
+        path = value(node, REG.relativePath, str)
+        if path in plan["source_fingerprint"]:
+            raise ValueError("Duplicate source fingerprint path.")
+        plan["source_fingerprint"][path] = value(node, REG.sha256, str)
+    numbers = set()
+    for phase in graph.objects(run, REG.phase):
+        number = value(phase, REG.phaseNumber, int)
+        if number not in (1, 2) or number in numbers:
+            raise ValueError("Invalid or duplicate regression phase.")
+        numbers.add(number)
+        plan[f"phase{number}"] = sequence(phase, REG.selectedTests)
+        results = list(graph.objects(phase, REG.result))
+        if not results:
+            continue
+        if len(results) != 1:
+            raise ValueError("Duplicate phase result.")
+        node = results[0]
+        result = {"complete": value(node, REG.complete, bool)}
+        for key, predicate, kind in (("status", REG.status, str), ("exit_code", REG.exitCode, int)):
+            if (node, predicate, None) in graph:
+                result[key] = value(node, predicate, kind)
+        for key, predicate in (("started", REG.startedTests), ("finished", REG.finishedTests)):
+            if (node, predicate, None) in graph:
+                result[key] = sequence(node, predicate)
+        if (node, REG.outcomeSummary, None) in graph:
+            summary = one(node, REG.outcomeSummary)
+            result["outcomes"] = {}
+            for outcome in graph.objects(summary, REG.outcome):
+                label = value(outcome, REG.label, str)
+                count = value(outcome, REG["count"], int)
+                if label in result["outcomes"] or count < 0:
+                    raise ValueError("Invalid outcome count or duplicate label.")
+                result["outcomes"][label] = count
+        if result["complete"]:
+            selected = plan[f"phase{number}"]
+            if (result.get("exit_code") not in (0, 1)
+                    or Counter(result.get("started", [])) != Counter(selected)
+                    or Counter(result.get("finished", [])) != Counter(selected)):
+                raise ValueError("Completed phase lacks exact execution evidence.")
+        document["results"][str(number)] = result
+    if numbers != {1, 2}:
+        raise ValueError("Both phases must be defined.")
+    return document
 
 
 def worker(phase):
@@ -90,7 +249,7 @@ def worker(phase):
                 self.document = {"run_id": uuid4().hex, "plan": plan, "results": {}}
             else:
                 try:
-                    self.document = json.loads(MANIFEST.read_text(encoding="utf-8"))
+                    self.document = load_manifest()
                 except (OSError, ValueError):
                     raise pytest.UsageError("Run Phase 1 first; its partition manifest is missing or invalid.")
                 if self.document.get("plan") != plan:
@@ -112,7 +271,7 @@ def worker(phase):
             items[:] = selected
             print(f"\nRun {self.document['run_id']}: {len(eligible)} eligible tests")
             print(f"Phase 1: {len(first)}; Phase 2: {len(second)}; overlap: 0; omitted eligible tests: 0")
-            print(f"Existing policy exclusions: {len(self.excluded)} (listed in regression-partition.json)")
+            print(f"Existing policy exclusions: {len(self.excluded)} (listed in regression-partition.ttl)")
             print(f"Executing Phase {phase}: {len(selected)}; deferred to other phase: {len(other)}", flush=True)
 
         def pytest_runtest_logstart(self, nodeid, location):

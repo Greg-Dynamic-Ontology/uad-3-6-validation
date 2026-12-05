@@ -10,7 +10,7 @@ if not exist "regression_phase_runner.py" (
     echo ERROR: Save regression_phase_runner.py in this directory first.
     exit /b 1
 )
-if not exist "regression-partition.json" (
+if not exist "regression-partition.ttl" (
     echo ERROR: Run Phase 1 first.
     exit /b 1
 )
@@ -24,5 +24,5 @@ echo This replaces regression-phase-2.log. Do not edit tests between phases.
 set "phase_exit=%ERRORLEVEL%"
 echo Combined regression exit code: %phase_exit%
 echo Log: %~dp0regression-phase-2.log
-echo Keep both phase logs and regression-partition.json for analysis.
+echo Keep both phase logs and regression-partition.ttl for analysis.
 exit /b %phase_exit%

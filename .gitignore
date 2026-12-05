@@ -92,3 +92,13 @@ dist/
 # Keep extracted reference materials; omit ZIP archive files.
 /chatgpt-sources/sources/**/*.zip
 !/chatgpt-sources/sources/**/*.zip/
+
+# --------------------------------------------------------------------
+# Generated regression evidence (runner scripts remain trackable)
+# --------------------------------------------------------------------
+
+/regression-phase-1.log
+/regression-phase-2.log
+/regression-test.log
+/regression-partition.ttl
+/regression-partition.ttl.tmp
