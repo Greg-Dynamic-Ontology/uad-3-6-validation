@@ -57,6 +57,7 @@ class RdfProjectionArtifact(BaseModel):
 
 class GovernedSchemaAssessment(BaseModel):
     """XSD outcome for the same upload; separate from business findings."""
+
     schema_name: str
     schema_version: str
     sha256: str
@@ -79,6 +80,7 @@ class UnevaluatedConstraint(BaseModel):
 
 class ValidationCoverage(BaseModel):
     """Completeness is relative to selected rules, not the whole workbook."""
+
     scope: str = "selected-constraints"
     source_rule_count: int
     selected_rule_ids: list[str]
@@ -91,6 +93,7 @@ class ValidationCoverage(BaseModel):
 
 class ValidationFailure(BaseModel):
     """Customer-facing explanation of processing failure and recovery action."""
+
     message: str
     suggested_action: str
 
@@ -100,10 +103,13 @@ class ValidationRun(BaseModel):
 
     package_name: str | None = None
     source_sha256: str | None = None
-    schema_assessment: GovernedSchemaAssessment | None = Field(default=None, alias="schema")
+    schema_assessment: GovernedSchemaAssessment | None = Field(
+        default=None, alias="schema"
+    )
     coverage: ValidationCoverage | None = None
     failure: ValidationFailure | None = None
     processing_status: str | None = None
+    data_validation_stage: str | None = None
     passed: bool | None = None
     run_id: str
     uad_version: str = "3.6"
