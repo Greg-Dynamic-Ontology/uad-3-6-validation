@@ -2,11 +2,11 @@
 @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
 
-<https://dynamicontology.com/uad36/configuration/user>
+<https://dynamicontology.com/uad36/configuration/developer>
     rdf:type cfg:ApplicationConfiguration ;
     cfg:graphdbEndpoint <http://localhost:7200> ;
-    rdfs:label "UAD 3.6 user configuration" ;
-    cfg:usesExperience cfg:UserExperience ;
+    rdfs:label "UAD 3.6 developer configuration" ;
+    cfg:usesExperience cfg:DeveloperExperience ;
     cfg:usesPipeline cfg:UadValidationPipeline ;
     cfg:hasSourceWorkbooks cfg:SourceWorkbooks ;
     cfg:activeComplianceSource cfg:FannieMaeComplianceRulesWorkbook .
@@ -21,13 +21,13 @@ cfg:FannieMaeComplianceRulesWorkbook
     cfg:sourceFileLocation "../specs/fannie-mae/Appendix H-1 UAD Compliance Rules - URAR v1.5.xlsm" ;
     cfg:ruleDataSheetName "UAD Compliance Rules v1.5" .
 
-cfg:UserExperience
+cfg:DeveloperExperience
     rdf:type cfg:UserExperienceProfile ;
-    rdfs:label "User experience" ;
+    rdfs:label "Developer experience" ;
     cfg:showsOverallProgress true ;
-    cfg:showsPipelineStages false ;
-    cfg:showsTechnicalArtifacts false ;
-    cfg:showsDeveloperDiagnostics false .
+    cfg:showsPipelineStages true ;
+    cfg:showsTechnicalArtifacts true ;
+    cfg:showsDeveloperDiagnostics true .
 
 cfg:UadValidationPipeline
     rdf:type cfg:ValidationPipeline ;
