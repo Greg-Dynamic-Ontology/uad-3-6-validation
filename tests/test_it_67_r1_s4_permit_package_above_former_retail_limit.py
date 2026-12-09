@@ -29,12 +29,20 @@ from tests.test_it_67_r1_s1_offer_approved_credit_packages import (
 )
 
 
+# IS-3R2S1: explicit merchant identity; nothing relies on a default merchant.
+MERCHANT_ACCOUNT_ID = "it67-r1s4-merchant"
+
+
 class RecordingCheckoutProvider:
+    merchant_environment = "sandbox"
+    merchant_account_id = MERCHANT_ACCOUNT_ID
     def __init__(self):
         self.calls = []
         self.result = {
             "checkout_id": "it67-r1-s4-checkout",
             "checkout_url": "https://payments.example.test/checkout/it67-r1-s4",
+            "merchant_environment": self.merchant_environment,
+            "merchant_account_id": self.merchant_account_id,
         }
 
     allowed_checkout_origins = ("https://payments.example.test",)

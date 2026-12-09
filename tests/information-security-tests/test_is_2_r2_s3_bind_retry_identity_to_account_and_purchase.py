@@ -25,6 +25,10 @@ OTHER_IDENTITY = "is2-r2-s3-other-identity"
 KEY = "is2-r2-s3-shared-key-string"
 
 
+# IS-3R2S1: explicit merchant identity; nothing relies on a default merchant.
+MERCHANT_ACCOUNT_ID = "is2-r2s3-merchant"
+
+
 def _snapshot():
     path = CustomerValidationStore().path.resolve()
     assert path.is_file()
@@ -90,10 +94,12 @@ def test_is_2_r2_s3_bind_retry_identity_to_account_and_purchase(
                "Sec-Fetch-Site": "same-origin", "Idempotency-Key": KEY}
     provider = Mock(name="payment_provider")
     provider.merchant_environment = "is2-test"
+    provider.merchant_account_id = MERCHANT_ACCOUNT_ID
     provider.create_checkout.side_effect = lambda **terms: {
         "checkout_id": "checkout-" + terms["purchase_id"],
         "checkout_url": "https://payments.example.test/hosted/" + terms["purchase_id"],
         "merchant_environment": "is2-test",
+        "merchant_account_id": MERCHANT_ACCOUNT_ID,
     }
     provider.allowed_checkout_origins = ("https://payments.example.test",)
     monkeypatch.setattr(entry, "_checkout_provider", provider)

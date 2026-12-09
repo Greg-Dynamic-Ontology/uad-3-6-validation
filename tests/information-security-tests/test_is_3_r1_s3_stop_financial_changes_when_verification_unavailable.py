@@ -24,8 +24,13 @@ TOKEN = "synthetic-is3-r1-s3-provider-credential"
 SIGNATURE = "synthetic-is3-r1-s3-authentication"
 
 
+# IS-3R2S1: explicit merchant identity; nothing relies on a default merchant.
+MERCHANT_ACCOUNT_ID = "is3-r1s3-merchant"
+
+
 class OutageProvider:
     merchant_environment = "sandbox"
+    merchant_account_id = MERCHANT_ACCOUNT_ID
     allowed_checkout_origins = ("https://payments.example.test",)
 
     def __init__(self, stage, exception_type):
@@ -43,6 +48,7 @@ class OutageProvider:
             "checkout_id": "is3-r1-s3-checkout",
             "checkout_url": "https://payments.example.test/checkout/is3-r1-s3",
             "merchant_environment": self.merchant_environment,
+            "merchant_account_id": MERCHANT_ACCOUNT_ID,
         }
 
     def _outage(self):
@@ -125,6 +131,7 @@ def test_is_3_r1_s3_stop_financial_changes_when_verification_unavailable(
         "customer_account_id": ACCOUNT_ID, "checkout_id": result["checkout_id"],
         "amount_cents": quote["price_cents"], "currency": quote["currency"],
         "merchant_environment": "sandbox",
+        "merchant_account_id": MERCHANT_ACCOUNT_ID,
     }
     raw = json.dumps({**provider.payment, "credential": TOKEN}).encode("utf-8")
     before = _snapshot()

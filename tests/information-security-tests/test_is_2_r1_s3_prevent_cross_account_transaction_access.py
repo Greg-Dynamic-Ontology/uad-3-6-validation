@@ -39,6 +39,10 @@ CHECKOUT_ID = "is2-r1-s3-private-checkout"
 SIGNATURE = "synthetic-is2-r1-s3-signature"
 
 
+# IS-3R2S1: explicit merchant identity; nothing relies on a default merchant.
+MERCHANT_ACCOUNT_ID = "is2-r1s3-merchant"
+
+
 def _database_snapshot():
     """Include both accounts and every financial table in the comparison."""
     path = CustomerValidationStore().path.resolve()
@@ -81,12 +85,14 @@ def test_is_2_r1_s3_prevent_cross_account_transaction_access(
 
     provider = Mock(name="payment_provider")
     provider.merchant_environment = "sandbox"
+    provider.merchant_account_id = MERCHANT_ACCOUNT_ID
     provider.create_checkout.return_value = {
         "checkout_id": CHECKOUT_ID,
         "checkout_url": (
             "https://payments.example.test/checkout/is2-r1-s3"
         ),
         "merchant_environment": "sandbox",
+        "merchant_account_id": MERCHANT_ACCOUNT_ID,
     }
     provider.verify_notification.side_effect = _verified_test_notification
     provider.allowed_checkout_origins = ("https://payments.example.test",)
@@ -139,6 +145,7 @@ def test_is_2_r1_s3_prevent_cross_account_transaction_access(
         "amount_cents": quote["price_cents"],
         "currency": quote["currency"],
         "merchant_environment": "sandbox",
+        "merchant_account_id": MERCHANT_ACCOUNT_ID,
     }
     captured = billing_client.post(
         "/payment-notifications",

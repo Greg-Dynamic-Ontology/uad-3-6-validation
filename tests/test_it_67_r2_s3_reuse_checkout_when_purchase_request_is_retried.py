@@ -22,7 +22,13 @@ from tests.test_it_67_r1_s1_offer_approved_credit_packages import (
 )
 
 
+# IS-3R2S1: explicit merchant identity; nothing relies on a default merchant.
+MERCHANT_ACCOUNT_ID = "it67-r2s3-merchant"
+
+
 class RecordingProvider:
+    merchant_environment = "sandbox"
+    merchant_account_id = MERCHANT_ACCOUNT_ID
     def __init__(self):
         self.calls = []
 
@@ -32,7 +38,9 @@ class RecordingProvider:
         self.calls.append(dict(terms))
         number = len(self.calls)
         return {"checkout_id": f"provider-checkout-{number}",
-                "checkout_url": f"https://payments.example.test/checkout/{number}"}
+                "checkout_url": f"https://payments.example.test/checkout/{number}",
+                "merchant_environment": self.merchant_environment,
+                "merchant_account_id": self.merchant_account_id}
 
 
 @pytest.fixture

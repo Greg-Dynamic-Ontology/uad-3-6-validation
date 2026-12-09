@@ -25,6 +25,10 @@ from tests.test_it_67_r1_s1_offer_approved_credit_packages import ACCOUNT_ID, bi
 APPROVED = "https://payments.example.test"
 
 
+# IS-3R2S1: explicit merchant identity; nothing relies on a default merchant.
+MERCHANT_ACCOUNT_ID = "is2-r3s1-merchant"
+
+
 def _state():
     path = CustomerValidationStore().path.resolve()
     with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
@@ -51,11 +55,13 @@ def _setup(client, monkeypatch, destination):
                "Sec-Fetch-Site": "same-origin", "Idempotency-Key": "is2-r3-s1-checkout"}
     provider = Mock(name="configured_provider")
     provider.merchant_environment = "is2-test"
+    provider.merchant_account_id = MERCHANT_ACCOUNT_ID
     provider.allowed_checkout_origins = (APPROVED,)
     provider.create_checkout.return_value = {
         "checkout_id": "is2-r3-s1-provider-checkout",
         "checkout_url": destination,
         "merchant_environment": "is2-test",
+        "merchant_account_id": MERCHANT_ACCOUNT_ID,
     }
     monkeypatch.setattr(entry, "_checkout_provider", provider)
     created = client.post("/credit-quotes", headers=headers, json={

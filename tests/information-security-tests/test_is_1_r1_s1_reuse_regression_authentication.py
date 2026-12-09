@@ -27,7 +27,7 @@ from rdflib import Graph, Literal, Namespace, RDF, URIRef
 
 
 # File location:
-# <project>/tests/information-secrity-tests/<this file>
+# <project>/tests/information-security-tests/<this file>
 ROOT = Path(__file__).resolve().parents[2]
 
 IS1 = Namespace("https://dynamicontology.com/uad36/testing/is1#")

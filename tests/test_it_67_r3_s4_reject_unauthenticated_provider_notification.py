@@ -32,7 +32,13 @@ TOKEN = "synthetic-payment-token-do-not-log-r3s4"
 SIGNATURE = "synthetic-invalid-signature-do-not-log-r3s4"
 
 
+# IS-3R2S1: explicit merchant identity; nothing relies on a default merchant.
+MERCHANT_ACCOUNT_ID = "it67-r3s4-merchant"
+
+
 class RejectingProvider:
+    merchant_environment = "sandbox"
+    merchant_account_id = MERCHANT_ACCOUNT_ID
     def __init__(self):
         self.verifications = []
         self.payment_checks = []
@@ -41,7 +47,9 @@ class RejectingProvider:
 
     def create_checkout(self, **terms):
         return {"checkout_id": "checkout-r3s4",
-                "checkout_url": "https://payments.example.test/checkout/r3s4"}
+                "checkout_url": "https://payments.example.test/checkout/r3s4",
+                "merchant_environment": self.merchant_environment,
+                "merchant_account_id": self.merchant_account_id}
 
     def verify_notification(self, *, raw_body, signature):
         self.verifications.append((raw_body, signature))
@@ -96,6 +104,8 @@ def test_it_67_r3_s4_reject_unauthenticated_provider_notification(
         "payment_id": "forged-payment-r3s4",
         "amount_cents": 210000,
         "currency": "USD",
+        "merchant_environment": "sandbox",
+        "merchant_account_id": MERCHANT_ACCOUNT_ID,
         "payment_token": TOKEN,
         "provider_secret": SECRET,
     }).encode("utf-8")

@@ -30,7 +30,13 @@ TOKEN = "synthetic-payment-token-do-not-log-r3s4"
 SIGNATURE = "synthetic-invalid-signature-do-not-log-r3s4"
 
 
+# IS-3R2S1: explicit merchant identity; nothing relies on a default merchant.
+MERCHANT_ACCOUNT_ID = "is3-r1s1-merchant"
+
+
 class AuthenticatingTestProvider:
+    merchant_environment = "sandbox"
+    merchant_account_id = MERCHANT_ACCOUNT_ID
     def __init__(self):
         self.verifications = []
         self.payment_checks = []
@@ -39,7 +45,9 @@ class AuthenticatingTestProvider:
 
     def create_checkout(self, **terms):
         return {"checkout_id": "checkout-r3s4",
-                "checkout_url": "https://payments.example.test/checkout/r3s4"}
+                "checkout_url": "https://payments.example.test/checkout/r3s4",
+                "merchant_environment": self.merchant_environment,
+                "merchant_account_id": self.merchant_account_id}
 
     endpoint = "/payment-notifications"
 
@@ -104,6 +112,8 @@ def test_is_3_r1_s1_reject_unverifiable_notification_authenticity(
         "payment_id": "forged-payment-r3s4",
         "amount_cents": 210000,
         "currency": "USD",
+        "merchant_environment": "sandbox",
+        "merchant_account_id": MERCHANT_ACCOUNT_ID,
         "payment_token": TOKEN,
         "provider_secret": SECRET,
     }).encode("utf-8")

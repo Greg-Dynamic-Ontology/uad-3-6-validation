@@ -30,6 +30,10 @@ from tests.test_it_67_r1_s1_offer_approved_credit_packages import (
 )
 
 
+# IS-3R2S1: explicit merchant identity; nothing relies on a default merchant.
+MERCHANT_ACCOUNT_ID = "it67-r2s1-merchant"
+
+
 def _read_purchase(purchase_id):
     path = CustomerValidationStore().path
     with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2) as db:
@@ -54,12 +58,16 @@ def _credits():
 
 
 class RecordingHostedProvider:
+    merchant_environment = "sandbox"
+    merchant_account_id = MERCHANT_ACCOUNT_ID
     def __init__(self):
         self.calls = []
         self.purchase_at_call = None
         self.result = {
             "checkout_id": "provider-it67-r2-s1",
             "checkout_url": "https://payments.example.test/hosted/it67-r2-s1",
+            "merchant_environment": self.merchant_environment,
+            "merchant_account_id": self.merchant_account_id,
         }
 
     allowed_checkout_origins = ("https://payments.example.test",)

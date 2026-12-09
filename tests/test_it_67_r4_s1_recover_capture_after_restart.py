@@ -25,15 +25,21 @@ from app.services.account_cycle_validation import CycleStore
 from tests.test_it_67_r1_s1_offer_approved_credit_packages import ACCOUNT_ID, IDENTITY_ID, billing_client
 
 
+# IS-3R2S1: explicit merchant identity; nothing relies on a default merchant.
+MERCHANT_ACCOUNT_ID = "it67-r4s1-merchant"
+
+
 class CheckoutProvider:
     merchant_environment = "sandbox"
+    merchant_account_id = MERCHANT_ACCOUNT_ID
 
     allowed_checkout_origins = ("https://payments.example.test",)
 
     def create_checkout(self, **terms):
         return {"checkout_id": "checkout-r4s1",
                 "checkout_url": "https://payments.example.test/checkout/r4s1",
-                "merchant_environment": self.merchant_environment}
+                "merchant_environment": self.merchant_environment,
+                "merchant_account_id": MERCHANT_ACCOUNT_ID}
 
 
 def _restart_worker(event_path):
@@ -46,6 +52,7 @@ def _restart_worker(event_path):
 
     class RecoveryProvider:
         merchant_environment = "sandbox"
+        merchant_account_id = MERCHANT_ACCOUNT_ID
 
         def verify_payment(self, *, checkout_id):
             calls.append(checkout_id)
@@ -131,6 +138,7 @@ def test_it_67_r4_s1_recover_capture_after_restart(billing_client, monkeypatch, 
         "checkout_id": checkout.json()["checkout_id"],
         "amount_cents": quote["price_cents"], "currency": quote["currency"],
         "merchant_environment": "sandbox",
+        "merchant_account_id": MERCHANT_ACCOUNT_ID,
     }
     event_path = tmp_path / "simulated-provider-capture.json"
     event_path.write_text(json.dumps(event), encoding="utf-8")

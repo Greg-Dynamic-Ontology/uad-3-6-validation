@@ -21,8 +21,13 @@ from app.services.account_cycle_validation import CycleStore
 from tests.test_it_67_r1_s1_offer_approved_credit_packages import ACCOUNT_ID, billing_client
 
 
+# IS-3R2S1: explicit merchant identity; nothing relies on a default merchant.
+MERCHANT_ACCOUNT_ID = "it67-r3s2-merchant"
+
+
 class OutcomeProvider:
     merchant_environment = "sandbox"
+    merchant_account_id = MERCHANT_ACCOUNT_ID
 
     def __init__(self):
         self.verified = []
@@ -34,6 +39,7 @@ class OutcomeProvider:
             "checkout_id": "checkout-r3s2",
             "checkout_url": "https://payments.example.test/checkout/r3s2",
             "merchant_environment": self.merchant_environment,
+            "merchant_account_id": MERCHANT_ACCOUNT_ID,
         }
 
     def verify_notification(self, *, raw_body, signature):
@@ -102,6 +108,7 @@ def test_it_67_r3_s2_preserve_balance_when_payment_is_not_captured(
         "amount_cents": quote["price_cents"],
         "currency": quote["currency"],
         "merchant_environment": "sandbox",
+        "merchant_account_id": MERCHANT_ACCOUNT_ID,
     }
     response = billing_client.post("/payment-notifications",
         content=json.dumps(event), headers={

@@ -6,6 +6,11 @@ data-testid fields asserted below. The receipt includes the current available
 credit balance. This scenario interprets receipt delivery as an in-app receipt,
 not email delivery.
 
+Merchant identity is explicit (IS-3R2S1 contract): provider.merchant_account_id
+and merchant_environment identify the configured merchant, the checkout result
+returns both, and the verified capture event carries both. Nothing relies on a
+default merchant account or on environment fallback.
+
 Real application routes, authorization and temporary SQLite persistence are used.
 Only external identity and provider verification are substituted. Playwright
 renders the server's actual HTML; this does not test live hosted checkout,
@@ -25,6 +30,7 @@ from tests.test_it_67_r1_s1_offer_approved_credit_packages import ACCOUNT_ID, bi
 
 class CaptureProvider:
     merchant_environment = "sandbox"
+    merchant_account_id = "it67-r3s1-merchant"
 
     def __init__(self):
         self.verified = []
@@ -36,6 +42,7 @@ class CaptureProvider:
             "checkout_id": "checkout-r3s1",
             "checkout_url": "https://payments.example.test/checkout/r3s1",
             "merchant_environment": self.merchant_environment,
+            "merchant_account_id": self.merchant_account_id,
         }
 
     def verify_notification(self, *, raw_body, signature):
@@ -96,7 +103,8 @@ def test_it_67_r3_s1_credit_confirmed_package_purchase_exactly_once(
         "status": "captured", "purchase_id": purchase_id,
         "customer_account_id": ACCOUNT_ID, "checkout_id": checkout["checkout_id"],
         "amount_cents": price_cents, "currency": "USD",
-        "merchant_environment": "sandbox",
+        "merchant_environment": provider.merchant_environment,
+        "merchant_account_id": provider.merchant_account_id,
     }
     for _ in range(2):
         response = billing_client.post("/payment-notifications",

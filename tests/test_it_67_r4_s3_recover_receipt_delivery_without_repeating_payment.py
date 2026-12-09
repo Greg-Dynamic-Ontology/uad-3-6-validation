@@ -20,8 +20,13 @@ from app.services.account_cycle_validation import CycleStore
 from tests.test_it_67_r1_s1_offer_approved_credit_packages import ACCOUNT_ID, billing_client
 
 
+# IS-3R2S1: explicit merchant identity; nothing relies on a default merchant.
+MERCHANT_ACCOUNT_ID = "it67-r4s3-merchant"
+
+
 class ReceiptProvider:
     merchant_environment = "sandbox"
+    merchant_account_id = MERCHANT_ACCOUNT_ID
 
     def __init__(self):
         self.checkout_calls = 0
@@ -33,7 +38,8 @@ class ReceiptProvider:
         self.checkout_calls += 1
         return {"checkout_id": "checkout-r4s3",
                 "checkout_url": "https://payments.example.test/checkout/r4s3",
-                "merchant_environment": self.merchant_environment}
+                "merchant_environment": self.merchant_environment,
+                "merchant_account_id": MERCHANT_ACCOUNT_ID}
 
     def verify_notification(self, *, raw_body, signature):
         assert signature == "synthetic-verified-r4s3"
@@ -85,6 +91,7 @@ def test_it_67_r4_s3_recover_receipt_delivery_without_repeating_payment(
         "customer_account_id": ACCOUNT_ID, "checkout_id": checkout["checkout_id"],
         "amount_cents": quote["price_cents"], "currency": quote["currency"],
         "merchant_environment": "sandbox",
+        "merchant_account_id": MERCHANT_ACCOUNT_ID,
     }
     capture = billing_client.post("/payment-notifications", content=json.dumps(event),
         headers={"Content-Type": "application/json",

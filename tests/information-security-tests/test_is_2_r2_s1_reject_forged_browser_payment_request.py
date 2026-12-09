@@ -37,6 +37,10 @@ from tests.test_it_67_r1_s1_offer_approved_credit_packages import (
 UNTRUSTED_ORIGIN = "https://untrusted.example"
 
 
+# IS-3R2S1: explicit merchant identity; nothing relies on a default merchant.
+MERCHANT_ACCOUNT_ID = "is2-r2s1-merchant"
+
+
 def _database_snapshot():
     """Read all durable state, including quotes and payment records."""
     path = CustomerValidationStore().path.resolve()
@@ -101,6 +105,7 @@ def test_is_2_r2_s1_reject_forged_browser_payment_request(
 
     provider = Mock(name="payment_provider")
     provider.merchant_environment = "is2-test"
+    provider.merchant_account_id = MERCHANT_ACCOUNT_ID
     provider.create_checkout.return_value = {
         "checkout_id": "unexpected-is2-r2-s1-checkout",
         "checkout_url": (
@@ -108,6 +113,7 @@ def test_is_2_r2_s1_reject_forged_browser_payment_request(
             "unexpected-is2-r2-s1-checkout"
         ),
         "merchant_environment": "is2-test",
+        "merchant_account_id": MERCHANT_ACCOUNT_ID,
     }
     provider.allowed_checkout_origins = ("https://payments.example.test",)
     monkeypatch.setattr(entry, "_checkout_provider", provider)

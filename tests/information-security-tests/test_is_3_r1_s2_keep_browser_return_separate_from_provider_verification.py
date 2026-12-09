@@ -17,8 +17,13 @@ from app.services.account_cycle_validation import CycleStore
 from tests.test_it_67_r1_s1_offer_approved_credit_packages import ACCOUNT_ID, billing_client
 
 
+# IS-3R2S1: explicit merchant identity; nothing relies on a default merchant.
+MERCHANT_ACCOUNT_ID = "is3-r1s2-merchant"
+
+
 class CheckoutOnlyProvider:
     merchant_environment = "sandbox"
+    merchant_account_id = MERCHANT_ACCOUNT_ID
 
     def __init__(self):
         self.verification_calls = 0
@@ -32,6 +37,7 @@ class CheckoutOnlyProvider:
             "checkout_id": "checkout-r3s3",
             "checkout_url": "https://payments.example.test/checkout/r3s3",
             "merchant_environment": self.merchant_environment,
+            "merchant_account_id": MERCHANT_ACCOUNT_ID,
         }
 
     def verify_payment(self, *, checkout_id):
@@ -153,6 +159,7 @@ def test_is_3_r1_s2_keep_browser_return_separate_from_provider_verification(
         "amount_cents": quote["price_cents"],
         "currency": quote["currency"],
         "merchant_environment": "sandbox",
+        "merchant_account_id": MERCHANT_ACCOUNT_ID,
     }
     assert provider.payment_checks == []
     origin = str(billing_client.base_url).rstrip("/")

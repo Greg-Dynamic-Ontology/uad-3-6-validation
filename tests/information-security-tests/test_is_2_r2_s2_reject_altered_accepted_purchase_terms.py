@@ -31,6 +31,10 @@ OTHER_ACCOUNT = "is2-r2-s2-other-authorized-account"
 REQUEST_KEY = "is2-r2-s2-original-purchase"
 
 
+# IS-3R2S1: explicit merchant identity; nothing relies on a default merchant.
+MERCHANT_ACCOUNT_ID = "is2-r2s2-merchant"
+
+
 def _snapshot():
     path = CustomerValidationStore().path.resolve()
     assert path.is_file(), "SETUP: temporary store must exist."
@@ -115,10 +119,12 @@ def test_is_2_r2_s2_reject_altered_accepted_purchase_terms(
                "Sec-Fetch-Site": "same-origin"}
     provider = Mock(name="payment_provider")
     provider.merchant_environment = "is2-test"
+    provider.merchant_account_id = MERCHANT_ACCOUNT_ID
     provider.create_checkout.return_value = {
         "checkout_id": "is2-r2-s2-checkout",
         "checkout_url": "https://payments.example.test/hosted/is2-r2-s2",
         "merchant_environment": "is2-test",
+        "merchant_account_id": MERCHANT_ACCOUNT_ID,
     }
     provider.allowed_checkout_origins = ("https://payments.example.test",)
     monkeypatch.setattr(entry, "_checkout_provider", provider)

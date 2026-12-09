@@ -27,8 +27,13 @@ from app.services.account_cycle_validation import CycleStore
 from tests.test_it_67_r1_s1_offer_approved_credit_packages import ACCOUNT_ID, billing_client
 
 
+# IS-3R2S1: explicit merchant identity; nothing relies on a default merchant.
+MERCHANT_ACCOUNT_ID = "it67-r3s5-merchant"
+
+
 class VerifiedCaptureProvider:
     merchant_environment = "sandbox"
+    merchant_account_id = MERCHANT_ACCOUNT_ID
 
     def __init__(self):
         self.calls = []
@@ -39,7 +44,8 @@ class VerifiedCaptureProvider:
     def create_checkout(self, **terms):
         return {"checkout_id": "checkout-r3s5",
                 "checkout_url": "https://payments.example.test/checkout/r3s5",
-                "merchant_environment": self.merchant_environment}
+                "merchant_environment": self.merchant_environment,
+                "merchant_account_id": MERCHANT_ACCOUNT_ID}
 
     def verify_notification(self, *, raw_body, signature):
         assert signature == "synthetic-verified-signature"
@@ -96,6 +102,7 @@ def test_it_67_r3_s5_hold_inconsistent_capture_for_reconciliation(
         "amount_cents": quote["price_cents"],
         "currency": quote["currency"],
         "merchant_environment": "sandbox",
+        "merchant_account_id": MERCHANT_ACCOUNT_ID,
     }
     expected = payment[field]
     payment[field] = wrong

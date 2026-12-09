@@ -31,6 +31,10 @@ from tests.test_it_67_r1_s1_offer_approved_credit_packages import (
 )
 
 
+# IS-3R2S1: explicit merchant identity; nothing relies on a default merchant.
+MERCHANT_ACCOUNT_ID = "is2-r1s4-merchant"
+
+
 def _database_snapshot():
     """Read complete durable state without modifying the temporary store."""
     path = CustomerValidationStore().path.resolve()
@@ -96,12 +100,15 @@ def test_is_2_r1_s4_recheck_permission_after_billing_access_removed(
 
     provider = Mock(name="payment_provider")
     provider.merchant_environment = "is2-test"
+    provider.merchant_account_id = MERCHANT_ACCOUNT_ID
     provider.create_checkout.return_value = {
         "checkout_id": "unexpected-is2-r1-s4-checkout",
         "checkout_url": (
             "https://payments.example.test/hosted/"
             "unexpected-is2-r1-s4-checkout"
         ),
+        "merchant_environment": "is2-test",
+        "merchant_account_id": MERCHANT_ACCOUNT_ID,
     }
     provider.allowed_checkout_origins = ("https://payments.example.test",)
     monkeypatch.setattr(entry, "_checkout_provider", provider)

@@ -30,6 +30,10 @@ from tests.test_it_67_r1_s1_offer_approved_credit_packages import (
 )
 
 
+# IS-3R2S1: explicit merchant identity; nothing relies on a default merchant.
+MERCHANT_ACCOUNT_ID = "is2-r1s1-merchant"
+
+
 def _database_snapshot():
     """Read all durable records, including quotes, purchases, and credits."""
     path = CustomerValidationStore().path.resolve()
@@ -95,11 +99,14 @@ def test_is_2_r1_s1_reject_unauthenticated_payment_operation(
     # cannot be hidden by an unavailable or malformed provider substitute.
     provider = Mock(name="payment_provider")
     provider.merchant_environment = "is2-test"
+    provider.merchant_account_id = MERCHANT_ACCOUNT_ID
     provider.create_checkout.return_value = {
         "checkout_id": "unexpected-is2-checkout",
         "checkout_url": (
             "https://payments.example.test/hosted/unexpected-is2-checkout"
         ),
+        "merchant_environment": "is2-test",
+        "merchant_account_id": MERCHANT_ACCOUNT_ID,
     }
     provider.allowed_checkout_origins = ("https://payments.example.test",)
     monkeypatch.setattr(entry, "_checkout_provider", provider)

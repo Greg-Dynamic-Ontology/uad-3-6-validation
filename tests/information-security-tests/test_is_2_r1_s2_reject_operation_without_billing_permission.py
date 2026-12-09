@@ -44,6 +44,10 @@ USER_ID = "is2-r1-s2-nonbilling-user"
 IDENTITY_ID = "is2-r1-s2-external-identity"
 
 
+# IS-3R2S1: explicit merchant identity; nothing relies on a default merchant.
+MERCHANT_ACCOUNT_ID = "is2-r1s2-merchant"
+
+
 def _database_snapshot():
     """Read all durable records without modifying the temporary store."""
     path = CustomerValidationStore().path.resolve()
@@ -106,12 +110,15 @@ def test_is_2_r1_s2_reject_operation_without_billing_permission(
 
     provider = Mock(name="payment_provider")
     provider.merchant_environment = "is2-test"
+    provider.merchant_account_id = MERCHANT_ACCOUNT_ID
     provider.create_checkout.return_value = {
         "checkout_id": "unexpected-is2-r1-s2-checkout",
         "checkout_url": (
             "https://payments.example.test/hosted/"
             "unexpected-is2-r1-s2-checkout"
         ),
+        "merchant_environment": "is2-test",
+        "merchant_account_id": MERCHANT_ACCOUNT_ID,
     }
     provider.allowed_checkout_origins = ("https://payments.example.test",)
     monkeypatch.setattr(entry, "_checkout_provider", provider)

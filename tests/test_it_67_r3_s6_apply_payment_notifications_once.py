@@ -24,8 +24,13 @@ from app.services.account_cycle_validation import CycleStore
 from tests.test_it_67_r1_s1_offer_approved_credit_packages import ACCOUNT_ID, billing_client
 
 
+# IS-3R2S1: explicit merchant identity; nothing relies on a default merchant.
+MERCHANT_ACCOUNT_ID = "it67-r3s6-merchant"
+
+
 class NotificationProvider:
     merchant_environment = "sandbox"
+    merchant_account_id = MERCHANT_ACCOUNT_ID
 
     def __init__(self):
         self.barrier = None
@@ -37,6 +42,7 @@ class NotificationProvider:
             "checkout_id": "checkout-r3s6",
             "checkout_url": "https://payments.example.test/checkout/r3s6",
             "merchant_environment": self.merchant_environment,
+            "merchant_account_id": MERCHANT_ACCOUNT_ID,
         }
 
     def verify_notification(self, *, raw_body, signature):
@@ -131,6 +137,7 @@ def test_it_67_r3_s6_apply_payment_notifications_once(
         "amount_cents": quote["price_cents"],
         "currency": quote["currency"],
         "merchant_environment": "sandbox",
+        "merchant_account_id": MERCHANT_ACCOUNT_ID,
         "occurred_at": "2026-01-02T12:00:00+00:00",
     }
     events = [dict(event, event_id=f"capture-r3s6-{i}") for i in range(4)]

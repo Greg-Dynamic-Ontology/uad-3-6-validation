@@ -17,6 +17,10 @@ from tests.test_it_67_r1_s1_offer_approved_credit_packages import (
 )
 
 
+# IS-3R2S1: explicit merchant identity; nothing relies on a default merchant.
+MERCHANT_ACCOUNT_ID = "it67-r2s2-merchant"
+
+
 def _snapshot():
     path = CustomerValidationStore().path
     with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
@@ -24,6 +28,8 @@ def _snapshot():
 
 
 class RecordingProvider:
+    merchant_environment = "sandbox"
+    merchant_account_id = MERCHANT_ACCOUNT_ID
     def __init__(self):
         self.calls = []
 
@@ -32,7 +38,9 @@ class RecordingProvider:
     def create_checkout(self, **terms):
         self.calls.append(terms)
         return {"checkout_id": "unexpected-checkout",
-                "checkout_url": "https://payments.example.test/unexpected"}
+                "checkout_url": "https://payments.example.test/unexpected",
+                "merchant_environment": self.merchant_environment,
+                "merchant_account_id": self.merchant_account_id}
 
 
 @pytest.mark.parametrize("case", [
