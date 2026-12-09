@@ -34,6 +34,8 @@ class VerifiedCaptureProvider:
         self.calls = []
         self.event = None
 
+    allowed_checkout_origins = ("https://payments.example.test",)
+
     def create_checkout(self, **terms):
         return {"checkout_id": "checkout-r3s5",
                 "checkout_url": "https://payments.example.test/checkout/r3s5",

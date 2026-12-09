@@ -13,6 +13,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 
 from app.adapters.customer_validation_store import CustomerValidationStore
+from app.api.payment_request_security import require_same_origin_payment_request
+from app.api.checkout_destination_security import is_approved_checkout_destination
 from app.services.account_authorization import (
     AuthorizationResult, CustomerAccountActivity, authorize_customer_activity,
 )
@@ -415,6 +417,7 @@ def _quote_response(quote, status_code=200):
 @router.post("/credit-quotes", status_code=201)
 def create_credit_quote(request: Request, payload: CreditQuoteRequest):
     context, account = _billing_account(request, payload.customer_account_id)
+    require_same_origin_payment_request(request)
     package = next((p for p in _CREDIT_PACKAGES if p[0] == payload.package_id), None)
     if package is None:
         raise HTTPException(404, "Credit package not found in the current catalog.")
@@ -459,6 +462,7 @@ def get_credit_quote(request: Request, quote_id: str, customer_account_id: str):
 @router.post("/credit-quotes/{quote_id}/accept")
 def accept_credit_quote(request: Request, quote_id: str, payload: CreditQuoteAcceptance):
     context, account = _billing_account(request, payload.customer_account_id)
+    require_same_origin_payment_request(request)
     with CustomerValidationStore().connection() as db:
         _initialize_quotes(db)
         # Serialize acceptance so concurrent requests preserve the first actor
@@ -553,6 +557,7 @@ def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
     from urllib.parse import urlsplit
 
     context, account = _billing_account(request, payload.customer_account_id)
+    require_same_origin_payment_request(request)
     key = request.headers.get("Idempotency-Key")
     if key is not None and (not key.strip() or len(key) > 255):
         raise HTTPException(400, "Idempotency-Key must contain 1 to 255 characters.")
@@ -589,6 +594,9 @@ def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
                 })
         if provider is None:
             raise HTTPException(503, "A checkout payment provider is not configured.")
+        merchant_account_id = getattr(provider, "merchant_account_id", None)
+        if not isinstance(merchant_account_id, str) or not merchant_account_id.strip():
+            raise HTTPException(503, "The payment provider merchant account is not configured.")
         quote = _stored_quote(db, payload.quote_id, payload.customer_account_id)
         now = _quote_now()
         if quote["status"] != "accepted":
@@ -608,6 +616,7 @@ def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
             "quote_id": quote["quote_id"],
             "accepted_quote": quote,
             "merchant_environment": getattr(provider, "merchant_environment", None),
+            "merchant_account_id": merchant_account_id,
             "status": "pending",
             "created_at": now.isoformat(),
             "checkout_id": None,
@@ -638,16 +647,24 @@ def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
     checkout_url = checkout.get("checkout_url")
     if not isinstance(checkout_id, str) or not checkout_id.strip():
         raise HTTPException(502, "The payment provider returned no checkout identity.")
-    if not isinstance(checkout_url, str):
-        raise HTTPException(502, "The payment provider returned no checkout destination.")
-    try:
-        destination = urlsplit(checkout_url)
-        valid_destination = (destination.scheme == "https" and destination.hostname
-                             and not destination.username and not destination.password)
-    except ValueError:
-        valid_destination = False
-    if not valid_destination:
-        raise HTTPException(502, "The payment provider returned an invalid checkout destination.")
+    if not is_approved_checkout_destination(provider, checkout_url):
+        # Preserve the attempted purchase and safe evidence for reconciliation.
+        # Never persist or expose the rejected URL as a checkout destination.
+        with CustomerValidationStore().connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            purchase = _stored_purchase(db, purchase["purchase_id"], payload.customer_account_id)
+            purchase["checkout_id"] = None
+            purchase["checkout_url"] = None
+            purchase["checkout_failure"] = {
+                "code": "untrusted_checkout_destination",
+                "message": "The payment provider returned a destination outside the approved checkout policy.",
+                "recorded_at": _quote_now().isoformat(),
+            }
+            db.execute(
+                "UPDATE credit_purchases SET document=? WHERE purchase_id=? AND customer_account_id=?",
+                (json.dumps(purchase), purchase["purchase_id"], payload.customer_account_id),
+            )
+        raise HTTPException(502, "The payment provider returned an untrusted checkout destination.")
 
     with CustomerValidationStore().connection() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -731,7 +748,7 @@ def _reconcile_verified_capture(payment):
     fields = (
         "event_id", "payment_id", "status", "purchase_id",
         "customer_account_id", "checkout_id", "amount_cents", "currency",
-        "merchant_environment",
+        "merchant_environment", "merchant_account_id",
     )
     if (
         not isinstance(payment, dict)
@@ -785,6 +802,7 @@ def _reconcile_verified_capture(payment):
                 "currency": quote["currency"],
                 "purchase_id": purchase["purchase_id"],
                 "merchant_environment": purchase.get("merchant_environment"),
+                "merchant_account_id": purchase.get("merchant_account_id"),
                 "customer_account_id": purchase["customer_account_id"],
             }
             discrepancies = [
@@ -1066,6 +1084,7 @@ def reconcile_credit_purchase(
     enforces payment/purchase uniqueness, including across process restarts.
     """
     _billing_account(request, payload.customer_account_id)
+    require_same_origin_payment_request(request)
     with CustomerValidationStore().connection() as db:
         _initialize_purchases(db)
         purchase = _stored_purchase(db, purchase_id, payload.customer_account_id)

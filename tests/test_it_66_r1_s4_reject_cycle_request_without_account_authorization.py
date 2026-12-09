@@ -14,6 +14,8 @@ from uuid import uuid4
 
 import pytest
 
+from tests.it64_live_auth import session_state, sign_in
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -54,23 +56,11 @@ def test_it_66_r1_s4_reject_cycle_request_without_account_authorization(playwrig
     try:
         # Pytest owns Playwright; this test owns its browser and context.
         browser = playwright.chromium.launch(headless=False)
-        context = browser.new_context()
+        context = browser.new_context(storage_state=session_state(profile, base))
         page = context.new_page()
         try:
-            page.goto(base + "/login", wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_url(
-                lambda url: urlsplit(url).hostname == profile["hosted_sign_in_hostname"],
-                wait_until="domcontentloaded", timeout=30000,
-            )
-            print("Complete real sign-in in this test browser within three minutes. Do not upload a report.", flush=True)
-            try:
-                page.wait_for_url(
-                    lambda url: urlsplit(url).netloc == urlsplit(base).netloc
-                    and urlsplit(url).path not in {"/login", "/auth/callback"},
-                    wait_until="domcontentloaded", timeout=180000,
-                )
-            except BrowserTimeout:
-                pytest.fail("SETUP: real hosted sign-in did not complete.", pytrace=False)
+            # Validate the cached session, or perform real sign-in if expired.
+            sign_in(page, profile, base)
             identity_response = context.request.get(base + "/account/context", timeout=30000)
             assert identity_response.status == 200, "SETUP: sign-in must yield a verified account context."
             identity = identity_response.json()

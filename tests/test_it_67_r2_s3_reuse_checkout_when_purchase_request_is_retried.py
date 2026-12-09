@@ -26,6 +26,8 @@ class RecordingProvider:
     def __init__(self):
         self.calls = []
 
+    allowed_checkout_origins = ("https://payments.example.test",)
+
     def create_checkout(self, **terms):
         self.calls.append(dict(terms))
         number = len(self.calls)

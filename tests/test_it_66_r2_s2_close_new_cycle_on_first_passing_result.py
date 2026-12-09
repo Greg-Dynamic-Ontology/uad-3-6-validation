@@ -106,9 +106,10 @@ def test_it_66_r2_s2_closes_new_cycle_on_first_passing_result(
         profile = json.loads(profile_path.read_text(encoding="utf-8-sig"))
         account_id = _identity(profile, "customer_account_id")
         account_query = urlencode({"customer_account_id": account_id})
+        context.close()
+        context = browser.new_context(storage_state=session_state(profile, base))
         context.set_default_timeout(30000)
         page = context.new_page()
-        context.add_cookies(session_state(profile, base)["cookies"])
         sign_in(page, profile, base)
         authenticated = context.request.get(base + "/account/context")
         assert authenticated.status == 200, "Setup: real sign-in must return a linked account identity."

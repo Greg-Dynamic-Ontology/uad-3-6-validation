@@ -27,6 +27,8 @@ class OutcomeProvider:
     def __init__(self):
         self.verified = []
 
+    allowed_checkout_origins = ("https://payments.example.test",)
+
     def create_checkout(self, **terms):
         return {
             "checkout_id": "checkout-r3s2",

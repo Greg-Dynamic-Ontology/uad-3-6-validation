@@ -21,6 +21,8 @@ class CheckoutOnlyProvider:
     def __init__(self):
         self.verification_calls = 0
 
+    allowed_checkout_origins = ("https://payments.example.test",)
+
     def create_checkout(self, **terms):
         return {
             "checkout_id": "checkout-r3s3",

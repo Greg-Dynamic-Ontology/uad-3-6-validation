@@ -27,6 +27,8 @@ class ReceiptProvider:
         self.checkout_calls = 0
         self.verification_calls = 0
 
+    allowed_checkout_origins = ("https://payments.example.test",)
+
     def create_checkout(self, **terms):
         self.checkout_calls += 1
         return {"checkout_id": "checkout-r4s3",

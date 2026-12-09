@@ -25,6 +25,7 @@ from uuid import uuid4
 
 from lxml import etree
 import pytest
+from tests.it64_live_auth import session_state, sign_in
 from playwright.sync_api import (
     TimeoutError as BrowserTimeout,
     expect,
@@ -231,47 +232,15 @@ def test_it_66_br2_s1_submit_report_and_inspect_first_actionable_result(
     try:
         # Pytest owns Playwright; this test owns its browser and context.
         browser = playwright.chromium.launch(headless=False)
-        context = browser.new_context()
+        context = browser.new_context(storage_state=session_state(profile, base))
         context.set_default_timeout(30000)
         page = context.new_page()
         try:
             health = context.request.get(base + "/health", timeout=10000)
             assert health.status == 200, "SETUP: application is unavailable."
 
-            page.goto(
-                base + "/login",
-                wait_until="domcontentloaded",
-                timeout=30000,
-            )
-            try:
-                page.wait_for_url(
-                    lambda url: urlsplit(url).hostname
-                    == profile["hosted_sign_in_hostname"],
-                    wait_until="domcontentloaded",
-                    timeout=30000,
-                )
-                print(
-                    "\nComplete sign-in as the prepared test user in this "
-                    "browser within three minutes. The test will upload "
-                    "the report automatically; do not upload it yourself.",
-                    flush=True,
-                )
-                page.wait_for_url(
-                    lambda url: (
-                        urlsplit(url).scheme == origin.scheme
-                        and urlsplit(url).netloc == origin.netloc
-                        and urlsplit(url).path
-                        not in {"/login", "/auth/callback"}
-                    ),
-                    wait_until="domcontentloaded",
-                    timeout=180000,
-                )
-            except BrowserTimeout:
-                pytest.fail(
-                    "SETUP: real hosted sign-in did not complete. "
-                    "This is not the scenario's behavioral RED.",
-                    pytrace=False,
-                )
+            # No authentication responses are mocked or manufactured.
+            sign_in(page, profile, base)
 
             identity = _get_json(context, base + "/account/context")
             assert identity["user_account_id"] == user_id, (

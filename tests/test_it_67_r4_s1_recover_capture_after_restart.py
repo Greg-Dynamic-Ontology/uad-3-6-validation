@@ -28,6 +28,8 @@ from tests.test_it_67_r1_s1_offer_approved_credit_packages import ACCOUNT_ID, ID
 class CheckoutProvider:
     merchant_environment = "sandbox"
 
+    allowed_checkout_origins = ("https://payments.example.test",)
+
     def create_checkout(self, **terms):
         return {"checkout_id": "checkout-r4s1",
                 "checkout_url": "https://payments.example.test/checkout/r4s1",

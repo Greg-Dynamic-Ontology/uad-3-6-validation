@@ -1,6 +1,6 @@
 """IT-75R2S1: real-browser sign-out, with explicit WorkOS LQAS evidence.
 
-Run with pytest -s. Complete real sign-in in the browser, then follow the
+Run with pytest -s. Reuse provider state for real sign-in, then follow the
 terminal prompts. No mocked identity, fabricated session, or automatic pass.
 Use the same prepared test profile/store as IT-66R1S1 and a quiet test account.
 WorkOS session termination is checked manually in the dashboard; the automated
@@ -15,6 +15,8 @@ import sqlite3
 from urllib.parse import urlencode, urlsplit
 
 import pytest
+
+from tests.it64_live_auth import discard_session, session_state
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -99,7 +101,7 @@ def test_it_75_r2_s1_sign_out_from_customer_account_page(playwright):
 
     # Pytest owns Playwright; this test owns its browser and context.
     browser = playwright.chromium.launch(headless=False)
-    context = browser.new_context()
+    context = browser.new_context(storage_state=session_state(profile, base))
     page = context.new_page()
     page.set_default_timeout(10000)
 
@@ -121,7 +123,10 @@ def test_it_75_r2_s1_sign_out_from_customer_account_page(playwright):
 
     page.on("response", observe_response)
     try:
-        print("\nComplete real sign-in using the prepared test user. You have three minutes.", flush=True)
+        print("\nThis final test exercises a real authentication callback and sign-out. "
+              "The shared provider state is available for silent sign-in. "
+              "If no session remains valid, use the prepared test user. "
+              "Do not close the browser; the two WorkOS confirmations still follow.", flush=True)
         page.goto(base + "/login", wait_until="domcontentloaded", timeout=30000)
         _require((urlsplit(page.url).hostname == profile["hosted_sign_in_hostname"]) or (local(page.url) and bool(callback_seen)),
                  "SETUP BLOCKED: /login did not reach the configured hosted sign-in page.")
@@ -238,5 +243,7 @@ def test_it_75_r2_s1_sign_out_from_customer_account_page(playwright):
             pytrace=False,
         )
     finally:
+        # Logout may revoke the shared session even if a later assertion fails.
+        discard_session()
         context.close()
         browser.close()

@@ -37,6 +37,8 @@ class RejectingProvider:
         self.verifications = []
         self.payment_checks = []
 
+    allowed_checkout_origins = ("https://payments.example.test",)
+
     def create_checkout(self, **terms):
         return {"checkout_id": "checkout-r3s4",
                 "checkout_url": "https://payments.example.test/checkout/r3s4"}

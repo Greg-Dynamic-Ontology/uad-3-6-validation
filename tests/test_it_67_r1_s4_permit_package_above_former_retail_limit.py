@@ -37,6 +37,8 @@ class RecordingCheckoutProvider:
             "checkout_url": "https://payments.example.test/checkout/it67-r1-s4",
         }
 
+    allowed_checkout_origins = ("https://payments.example.test",)
+
     def create_checkout(self, *, purchase_id, customer_account_id, quote_id, package_id,
                         quantity, price_cents, currency, catalog_version):
         self.calls.append({

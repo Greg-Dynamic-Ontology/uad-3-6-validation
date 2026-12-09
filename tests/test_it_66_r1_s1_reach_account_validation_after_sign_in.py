@@ -14,6 +14,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 
+from tests.it64_live_auth import remember_session
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -132,6 +134,7 @@ def test_it_66_r1_s1_reach_account_validation_after_sign_in(playwright):
                 pytrace=False,
             )
         assert saw_callback, "Sign-in must return through the real application callback."
+        remember_session(page, profile, base)
         links = page.locator("a[href]")
         chosen = None
         for index in range(links.count()):

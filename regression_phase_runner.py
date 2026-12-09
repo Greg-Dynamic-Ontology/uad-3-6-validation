@@ -257,6 +257,8 @@ def worker(phase):
                 result = self.document.get("results", {}).get("1", {})
                 if not result.get("complete"):
                     raise pytest.UsageError("Phase 1 did not finish every selected test. Resolve interruption and rerun Phase 1.")
+                if result.get("exit_code") != 0:
+                    raise pytest.UsageError("IS-1: Phase 1 must be GREEN before interactive regression. Fix failures and start a new Phase 1 run.")
                 if "2" in self.document["results"]:
                     raise pytest.UsageError("Phase 2 already ran or started for this manifest. Start a new Phase 1 run to avoid duplicate execution.")
             selected_ids = set(plan[f"phase{phase}"])

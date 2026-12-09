@@ -62,6 +62,8 @@ class RecordingHostedProvider:
             "checkout_url": "https://payments.example.test/hosted/it67-r2-s1",
         }
 
+    allowed_checkout_origins = ("https://payments.example.test",)
+
     def create_checkout(self, *, customer_account_id, quote_id, package_id,
                         quantity, price_cents, currency, catalog_version,
                         purchase_id=None):

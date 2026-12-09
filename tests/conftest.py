@@ -1,13 +1,39 @@
-"""Shared pytest command-line options, collection policy, and test clocks."""
+"""Shared pytest options, collection policy, clocks, and auth cleanup."""
 
 from __future__ import annotations
 
 from datetime import date
+import sys
 
 import pytest
 
 
 CANONICAL_ARTIFACT_MARKER = "canonical_artifact"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def discard_regression_authentication_after_session():
+    """IS-1R1S1: discard temporary authentication after regression testing.
+
+    Authentication remains available for reuse throughout this pytest
+    session. Individual tests retain ownership of their isolated browser
+    contexts.
+
+    The finally block executes during fixture teardown, including normal
+    test failures. It does not depend on successful test completion.
+
+    Inspect sys.modules rather than importing the live authentication
+    helper into sessions that never used it.
+
+    This discards the local cached snapshot and identity key. It does not
+    revoke the user's WorkOS session or change application authentication.
+    """
+    try:
+        yield
+    finally:
+        auth = sys.modules.get("tests.it64_live_auth")
+        if auth is not None:
+            auth.discard_session()
 
 
 @pytest.fixture
@@ -37,7 +63,6 @@ def required_data_baseline_clock(monkeypatch: pytest.MonkeyPatch) -> date:
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     """Register the explicit comprehensive-artifact test switch."""
-
     parser.addoption(
         "--run-canonical-artifact",
         action="store_true",
@@ -48,7 +73,6 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 def pytest_configure(config: pytest.Config) -> None:
     """Document the marker so pytest never reports an unknown marker."""
-
     config.addinivalue_line(
         "markers",
         "canonical_artifact: comprehensive canonical artifact verification",
@@ -60,6 +84,18 @@ def pytest_collection_modifyitems(
     items: list[pytest.Item],
 ) -> None:
     """Deselect comprehensive artifact tests unless explicitly requested."""
+    # IS-1: the test that explicitly verifies fresh sign-in runs first.
+    # Provider session revocation runs last, after all ordinary consumers.
+    # Stable sorting preserves all other relative ordering and every node ID.
+    def authentication_order(item):
+        path = item.nodeid.split("::", 1)[0]
+        if path.endswith("test_it_66_r1_s1_reach_account_validation_after_sign_in.py"):
+            return 0
+        if path.endswith("test_it_75_r2_s1_sign_out_from_customer_account_page.py"):
+            return 2
+        return 1
+
+    items.sort(key=authentication_order)
 
     if config.getoption("--run-canonical-artifact"):
         return
