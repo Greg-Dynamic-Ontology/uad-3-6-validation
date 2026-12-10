@@ -493,6 +493,67 @@ def accept_credit_quote(request: Request, quote_id: str, payload: CreditQuoteAcc
 # There is no simulated checkout fallback in production.
 _checkout_provider = None
 
+# ADR-0024 rules 5 and 6 (IS-4R2S3): UAD_PAYMENT_ENVIRONMENT selects which
+# provider credentials are valid. Credentials that belong to another
+# environment are never substituted; the operation fails closed with 503.
+PAYMENT_ENVIRONMENT_SETTING = "UAD_PAYMENT_ENVIRONMENT"
+
+
+def _provider_failure(operation, error, **identifiers):
+    """Record a provider failure safely and return its diagnostic id (IS-4R3S1).
+
+    Provider exceptions may contain credentials, card data or tokens, so only
+    the exception type, the operation and safe identifiers are logged; the
+    exception text and traceback are never recorded or returned.
+    """
+    import logging
+
+    diagnostic_id = uuid4().hex
+    safe = {name: value for name, value in identifiers.items() if value is not None}
+    logging.getLogger("uad.payments").warning(
+        "Payment provider failure: operation=%s error_type=%s diagnostic_id=%s %s",
+        operation,
+        type(error).__name__,
+        diagnostic_id,
+        " ".join(f"{name}={value}" for name, value in sorted(safe.items())),
+        extra={
+            "event_type": "payment_provider_failure",
+            "operation": operation,
+            "error_type": type(error).__name__,
+            "diagnostic_id": diagnostic_id,
+            **safe,
+        },
+    )
+    return diagnostic_id
+
+
+def _payment_environment_mismatch(provider):
+    """Return True when the adapter's credentials belong to another environment.
+
+    An unset setting keeps today's behavior; whether that must also fail
+    closed is an open IS-4R2S3 decision. The diagnostic names the setting
+    and the diagnostic id only, never a credential or configured value.
+    """
+    import logging
+
+    configured = os.environ.get(PAYMENT_ENVIRONMENT_SETTING)
+    if configured is None:
+        return False
+    if getattr(provider, "merchant_environment", None) == configured.strip():
+        return False
+    diagnostic_id = uuid4().hex
+    logging.getLogger("uad.payments").warning(
+        "Payment operation prevented: provider credentials do not match %s; diagnostic_id=%s",
+        PAYMENT_ENVIRONMENT_SETTING,
+        diagnostic_id,
+        extra={
+            "event_type": "payment_environment_mismatch",
+            "setting": PAYMENT_ENVIRONMENT_SETTING,
+            "diagnostic_id": diagnostic_id,
+        },
+    )
+    return True
+
 
 class CreditCheckoutRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -597,6 +658,8 @@ def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
         merchant_account_id = getattr(provider, "merchant_account_id", None)
         if not isinstance(merchant_account_id, str) or not merchant_account_id.strip():
             raise HTTPException(503, "The payment provider merchant account is not configured.")
+        if _payment_environment_mismatch(provider):
+            raise HTTPException(503, "The payment provider is not configured for this environment.")
         quote = _stored_quote(db, payload.quote_id, payload.customer_account_id)
         now = _quote_now()
         if quote["status"] != "accepted":
@@ -631,16 +694,30 @@ def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
             ))
     # The transaction is committed and the connection closed before external
     # work. The provider receives the stable purchase identity for correlation.
-    checkout = provider.create_checkout(
-        purchase_id=purchase["purchase_id"],
-        customer_account_id=quote["customer_account_id"],
-        quote_id=quote["quote_id"],
-        package_id=quote["package_id"],
-        quantity=quote["quantity"],
-        price_cents=quote["price_cents"],
-        currency=quote["currency"],
-        catalog_version=quote["catalog_version"],
-    )
+    try:
+        checkout = provider.create_checkout(
+            purchase_id=purchase["purchase_id"],
+            customer_account_id=quote["customer_account_id"],
+            quote_id=quote["quote_id"],
+            package_id=quote["package_id"],
+            quantity=quote["quantity"],
+            price_cents=quote["price_cents"],
+            currency=quote["currency"],
+            catalog_version=quote["catalog_version"],
+        )
+    except Exception as error:
+        # The pending purchase stays recorded for reconciliation. The provider
+        # exception is not chained, logged or returned (IS-4R3S1).
+        diagnostic_id = _provider_failure(
+            "checkout_start", error,
+            purchase_id=purchase["purchase_id"],
+            customer_account_id=payload.customer_account_id,
+        )
+        return JSONResponse({
+            "detail": "The payment provider could not start checkout. Try again later.",
+            "purchase_id": purchase["purchase_id"],
+            "diagnostic_id": diagnostic_id,
+        }, status_code=503, headers={"Cache-Control": "no-store"})
     if not isinstance(checkout, dict):
         raise HTTPException(502, "The payment provider returned an invalid checkout.")
     checkout_id = checkout.get("checkout_id")
@@ -723,11 +800,13 @@ async def receive_payment_notification(request: Request):
         payment = verifier(raw_body=raw_body, signature=signature)
     except ValueError:
         return _reject_payment_notification()
-    except Exception:
+    except Exception as error:
         # An adapter outage is not proof of invalid origin. Do not expose an
         # exception that may contain credentials or notify success to callers.
+        diagnostic_id = _provider_failure("payment_notification", error)
         return JSONResponse({
             "detail": "Payment notification verification is temporarily unavailable.",
+            "diagnostic_id": diagnostic_id,
         }, status_code=503, headers={"Cache-Control": "no-store"})
     return _reconcile_verified_capture(payment)
 
@@ -1096,9 +1175,18 @@ def reconcile_credit_purchase(
         raise HTTPException(503, "Provider payment reconciliation is not configured.")
     try:
         payment = verifier(checkout_id=checkout_id)
-    except Exception:
+    except Exception as error:
         # Provider exceptions may contain credentials; expose no raw details.
-        raise HTTPException(503, "Provider payment verification is temporarily unavailable.") from None
+        diagnostic_id = _provider_failure(
+            "reconciliation", error,
+            purchase_id=purchase_id,
+            customer_account_id=payload.customer_account_id,
+            checkout_id=checkout_id,
+        )
+        return JSONResponse({
+            "detail": "Provider payment verification is temporarily unavailable.",
+            "diagnostic_id": diagnostic_id,
+        }, status_code=503, headers={"Cache-Control": "no-store"})
     # A query must never redirect reconciliation to an unrelated checkout.
     # Other mismatches are retained by the common financial-review processor.
     if not isinstance(payment, dict) or payment.get("checkout_id") != checkout_id:

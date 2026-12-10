@@ -16,6 +16,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
@@ -178,6 +179,24 @@ async def application_lifespan(application: FastAPI):
 
 
 app = FastAPI(title=settings.app_name, version="0.1.0")
+
+
+@app.exception_handler(RequestValidationError)
+async def reject_invalid_request_without_echo(request: Request, error: RequestValidationError):
+    """IS-4R1S2: reject invalid input without echoing submitted values.
+
+    FastAPI's default 422 repeats each rejected value ("input") and its
+    validation context ("ctx"). A caller may have sent raw card credentials
+    or other secrets, so keep only the error type, field location and
+    message. The field location still identifies what was rejected.
+    """
+    details = [
+        {"type": item.get("type"), "loc": list(item.get("loc", ())), "msg": item.get("msg")}
+        for item in error.errors()
+    ]
+    return JSONResponse({"detail": details}, status_code=422)
+
+
 _existing_lifespan = app.router.lifespan_context
 app.router.lifespan_context = application_lifespan
 # Deployment dependencies and workbook selection have separate configuration

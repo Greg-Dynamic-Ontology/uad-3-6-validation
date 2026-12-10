@@ -19,6 +19,18 @@
 # The four supplied values below are taken from the existing baseline.
 # These tests check required-data behavior, not all value-domain rules.
 #
+# Schema gate (IT-77R1S2, confirmed by Greg 2026-12-09):
+# schema validation runs first, and data constraints run only after it
+# passes. The four target elements are typed in the governed UAD schema
+# (SalesConcessionIndicator MISMOIndicator, SalesContractAmount MISMOAmount,
+# SalesContractDate MISMODate, SaleType SaleEnum). An empty or
+# whitespace-only value is invalid for those types, so the true-empty and
+# true-whitespace cases expect the schema gate to block data validation
+# and produce no required-data finding. Absent and nil targets remain
+# schema-valid and still expect the required-data finding (IT-34R1S1).
+# Empty-equals-missing for schema-valid empty text is covered by the
+# UAD1022 true-empty and true-whitespace cases in test-suite.ttl.
+#
 # This file requires the runner extension for multiple RDF files
 # and multiple conditional suites.
 
@@ -83,21 +95,23 @@ case:0600.0006-UAD1128-false-missing
 case:0600.0006-UAD1128-true-empty
     a t:ConditionalTestCase ;
     t:inSuite suite:conditional-required-UAD1128 ;
-    t:scenarioId "IT-34R1S1" ;
+    t:scenarioId "IT-77R1S2" ;
     t:triggerValue "true" ;
     t:expectedConditionResult true ;
     t:targetState t:Empty ;
-    t:expectedMatchingFindingCount 1 .
+    t:expectedDataValidationStage "NOT_RUN_SCHEMA_GATE" ;
+    t:expectedMatchingFindingCount 0 .
 
 case:0600.0006-UAD1128-true-whitespace
     a t:ConditionalTestCase ;
     t:inSuite suite:conditional-required-UAD1128 ;
-    t:scenarioId "IT-34R1S1" ;
+    t:scenarioId "IT-77R1S2" ;
     t:triggerValue "true" ;
     t:expectedConditionResult true ;
     t:targetState t:Whitespace ;
     t:targetValue " \t\n " ;
-    t:expectedMatchingFindingCount 1 .
+    t:expectedDataValidationStage "NOT_RUN_SCHEMA_GATE" ;
+    t:expectedMatchingFindingCount 0 .
 
 case:0600.0006-UAD1128-true-nil
     a t:ConditionalTestCase ;
@@ -161,21 +175,23 @@ case:0600.0008-UAD1129-false-missing
 case:0600.0008-UAD1129-true-empty
     a t:ConditionalTestCase ;
     t:inSuite suite:conditional-required-UAD1129 ;
-    t:scenarioId "IT-34R1S1" ;
+    t:scenarioId "IT-77R1S2" ;
     t:triggerValue "true" ;
     t:expectedConditionResult true ;
     t:targetState t:Empty ;
-    t:expectedMatchingFindingCount 1 .
+    t:expectedDataValidationStage "NOT_RUN_SCHEMA_GATE" ;
+    t:expectedMatchingFindingCount 0 .
 
 case:0600.0008-UAD1129-true-whitespace
     a t:ConditionalTestCase ;
     t:inSuite suite:conditional-required-UAD1129 ;
-    t:scenarioId "IT-34R1S1" ;
+    t:scenarioId "IT-77R1S2" ;
     t:triggerValue "true" ;
     t:expectedConditionResult true ;
     t:targetState t:Whitespace ;
     t:targetValue " \t\n " ;
-    t:expectedMatchingFindingCount 1 .
+    t:expectedDataValidationStage "NOT_RUN_SCHEMA_GATE" ;
+    t:expectedMatchingFindingCount 0 .
 
 case:0600.0008-UAD1129-true-nil
     a t:ConditionalTestCase ;
@@ -239,21 +255,23 @@ case:0600.0009-UAD1130-false-missing
 case:0600.0009-UAD1130-true-empty
     a t:ConditionalTestCase ;
     t:inSuite suite:conditional-required-UAD1130 ;
-    t:scenarioId "IT-34R1S1" ;
+    t:scenarioId "IT-77R1S2" ;
     t:triggerValue "true" ;
     t:expectedConditionResult true ;
     t:targetState t:Empty ;
-    t:expectedMatchingFindingCount 1 .
+    t:expectedDataValidationStage "NOT_RUN_SCHEMA_GATE" ;
+    t:expectedMatchingFindingCount 0 .
 
 case:0600.0009-UAD1130-true-whitespace
     a t:ConditionalTestCase ;
     t:inSuite suite:conditional-required-UAD1130 ;
-    t:scenarioId "IT-34R1S1" ;
+    t:scenarioId "IT-77R1S2" ;
     t:triggerValue "true" ;
     t:expectedConditionResult true ;
     t:targetState t:Whitespace ;
     t:targetValue " \t\n " ;
-    t:expectedMatchingFindingCount 1 .
+    t:expectedDataValidationStage "NOT_RUN_SCHEMA_GATE" ;
+    t:expectedMatchingFindingCount 0 .
 
 case:0600.0009-UAD1130-true-nil
     a t:ConditionalTestCase ;
@@ -317,21 +335,23 @@ case:0600.0017-UAD1135-false-missing
 case:0600.0017-UAD1135-true-empty
     a t:ConditionalTestCase ;
     t:inSuite suite:conditional-required-UAD1135 ;
-    t:scenarioId "IT-34R1S1" ;
+    t:scenarioId "IT-77R1S2" ;
     t:triggerValue "true" ;
     t:expectedConditionResult true ;
     t:targetState t:Empty ;
-    t:expectedMatchingFindingCount 1 .
+    t:expectedDataValidationStage "NOT_RUN_SCHEMA_GATE" ;
+    t:expectedMatchingFindingCount 0 .
 
 case:0600.0017-UAD1135-true-whitespace
     a t:ConditionalTestCase ;
     t:inSuite suite:conditional-required-UAD1135 ;
-    t:scenarioId "IT-34R1S1" ;
+    t:scenarioId "IT-77R1S2" ;
     t:triggerValue "true" ;
     t:expectedConditionResult true ;
     t:targetState t:Whitespace ;
     t:targetValue " \t\n " ;
-    t:expectedMatchingFindingCount 1 .
+    t:expectedDataValidationStage "NOT_RUN_SCHEMA_GATE" ;
+    t:expectedMatchingFindingCount 0 .
 
 case:0600.0017-UAD1135-true-nil
     a t:ConditionalTestCase ;

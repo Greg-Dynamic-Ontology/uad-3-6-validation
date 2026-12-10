@@ -1,7 +1,10 @@
 # UAD pre-commit regression tracker
 
-Last updated: 2026-11-28
-Status: **NOT READY TO COMMIT**
+Last updated: 2026-12-10
+Status: **ACCEPTED FOR GIT COMMIT BY GREG (2026-12-10), with one recorded Phase 2 exception**
+
+The 2026-12-10 run below is the latest result. Everything from "Original full
+regression" onward is historical evidence from 2026-11-28 and is kept unchanged.
 
 Scope: resolving regression failures and feature-file integrity issues before
 committing the IT-66, IT-67, and IT-75 work.
@@ -9,6 +12,50 @@ committing the IT-66, IT-67, and IT-75 work.
 New feature implementation is deferred until the existing work has a satisfactory
 pre-commit result. IT-76 is documented but not implemented. This tracker does not
 authorize code changes, discarding changes, a Git commit, or a Git push.
+
+## 2026-12-10 pre-commit regression (latest)
+
+Scope of the change set: IS-4 R1 to R3 tests and code, the `.gitignore`
+secret-file rules, ADR-0024 (Accepted) and ADR-0025, the IT-85, IT-86 and
+IS-8 feature files, the appraiser roster upload template, the terms-of-use
+drafts, and the RDF required-data suite corrections for the IT-77 schema gate.
+
+Commands, run by Greg from the project root, with GraphDB and UAD
+(`run-app.bat`) running:
+
+    run-regression-phase-1.bat
+    run-app-add-2-credits.bat
+    run-regression-phase-2.bat
+
+Results reported by Greg on 2026-12-10:
+
+| Phase | Result | Duration |
+|---|---|---|
+| Phase 1 (unattended) | **4,955 passed, 1 skipped, 7 deselected** | 29:06 |
+| Phase 2 (5 interactive WorkOS tests) | **3 passed, 2 failed** | not recorded |
+
+Phase 2 exception:
+
+- IT-66R1S1 (`tests/test_it_66_r1_s1_reach_account_validation_after_sign_in.py`)
+  timed out because the operator stepped away and missed the 3-minute hosted
+  sign-in window. This is an operator-timing failure, not a product failure.
+- IT-75R2S1 (`tests/test_it_75_r2_s1_sign_out_from_customer_account_page.py`)
+  failed as a knock-on effect of the missed sign-in.
+- No change in this set touches sign-in or sign-out. The previous Phase 2
+  run (2026-12-08) reported 5 passed.
+
+Decision: Greg accepted the run for a Git commit on 2026-12-10 ("Since we have
+not done any in the log=in, log-out space I and willing to say commit with a
+message and move on.", quoted as written). The two Phase 2 tests should pass on the next
+attended Phase 2 run; rerun them before the next release decision.
+
+Not verified in this entry: the reasons for the 7 deselections (existing
+conftest deselections), and the exact Phase 2 failure text (summarized from
+Greg's report). Logs: `regression-phase-1.log`, `regression-phase-2.log`,
+`regression-partition.ttl`.
+
+This acceptance covers a local Git commit only. It does not authorize a Git
+push or deployment.
 
 ## Original full regression
 
@@ -184,7 +231,7 @@ Before any approved correction:
 - [ ] Review final Git diff and staged content.
 - [ ] Obtain explicit authorization for the Git commit; do not infer push authorization.
 
-Latest full-suite rerun after fixes: **NOT YET RECORDED**.
+Latest full-suite rerun after fixes: **recorded 2026-12-10** (see "2026-12-10 pre-commit regression" above). The checklist items below are historical as of 2026-11-28.
 
 ## Original failure summary — historical evidence
 

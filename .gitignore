@@ -76,8 +76,13 @@ dist/
 # Local configuration (if ever added)
 # --------------------------------------------------------------------
 
+# IS-4R2S2: secret-bearing file types named in the working agreements
+# (.env, .env.*, *.pem, *.key) must never be tracked.
 .env
 .env.local
+.env.*
+*.pem
+*.key
 /config/configuration.ttl
 
 # --------------------------------------------------------------------

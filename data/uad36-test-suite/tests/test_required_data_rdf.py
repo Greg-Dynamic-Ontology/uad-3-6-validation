@@ -9,6 +9,14 @@ Current collection:
 
 RDF supplies test inputs and expectations, never production rules.
 All XML variations are created in memory.
+
+Schema gate (IT-77): data constraints run only after the submitted XML
+passes the governed XML Schema. Every case therefore states which
+data-validation stage it expects. The default is COMPLETED, so a case
+cannot pass merely because the schema gate blocked data validation.
+A case may declare t:expectedDataValidationStage "NOT_RUN_SCHEMA_GATE"
+when its constructed value is invalid for the element's XML Schema type
+(for example an empty xs:boolean); such a case expects no data findings.
 """
 
 from pathlib import Path, PurePosixPath
@@ -20,6 +28,7 @@ from rdflib import Graph, Literal, Namespace, RDF, URIRef
 from app.models.enums import Investor, RuleType, Severity
 from app.models.validation import ValidationRequest
 from app.services.validation import ValidationService
+from app.services.xml_schema_validator import UAD36_SCHEMA_PATH
 
 
 T = Namespace("https://dynamicontology.com/uad36/test-vocabulary#")
@@ -37,6 +46,9 @@ TYPE_PAIRS = {
 XSI = "http://www.w3.org/2001/XMLSchema-instance"
 NIL_ATTRIBUTE = f"{{{XSI}}}nil"
 TARGET_STATES = {T.Absent, T.Present, T.Empty, T.Whitespace, T.Nil}
+STAGE_COMPLETED = "COMPLETED"
+STAGE_SCHEMA_GATE = "NOT_RUN_SCHEMA_GATE"
+DATA_VALIDATION_STAGES = {STAGE_COMPLETED, STAGE_SCHEMA_GATE}
 
 
 def one(graph, subject, predicate):
@@ -325,6 +337,21 @@ def load_case_core(graph, member, suite):
     state = one(graph, member, T.targetState)
     if state not in TARGET_STATES:
         raise ValueError(f"{member}: unsupported targetState {state}")
+    stages = list(graph.objects(member, T.expectedDataValidationStage))
+    if len(stages) > 1:
+        raise ValueError(f"{member}: expected at most one data stage")
+    stage = (
+        string_value(graph, member, T.expectedDataValidationStage)
+        if stages
+        else STAGE_COMPLETED
+    )
+    if stage not in DATA_VALIDATION_STAGES:
+        raise ValueError(f"{member}: unsupported data stage {stage}")
+    if stage == STAGE_SCHEMA_GATE and state not in {T.Empty, T.Whitespace}:
+        raise ValueError(
+            f"{member}: only Empty or Whitespace targets may expect "
+            "the schema gate"
+        )
     case = {
         "id": str(member).rsplit("/", 1)[-1],
         "trigger_value": string_value(graph, member, T.triggerValue),
@@ -335,11 +362,17 @@ def load_case_core(graph, member, suite):
         "matching_count": count_value(
             graph, member, T.expectedMatchingFindingCount
         ),
+        "stage": stage,
     }
     condition = case["trigger_value"] == suite["condition_value"]
     if condition != case["condition_result"]:
         raise ValueError(f"{member}: inconsistent condition expectation")
-    if case["matching_count"] != int(condition and state != T.Present):
+    expected_count = (
+        0
+        if stage == STAGE_SCHEMA_GATE
+        else int(condition and state != T.Present)
+    )
+    if case["matching_count"] != expected_count:
         raise ValueError(f"{member}: inconsistent finding expectation")
     return case
 
@@ -457,7 +490,16 @@ def select_nodes(root, path, ns):
         raise ValueError(f"Invalid XML context {path}: {error}") from error
 
 
-def validate_xml(xml_text, package_name, service=None):
+def schema_messages(result):
+    assessment = result.schema_assessment
+    if assessment is None:
+        return ["no schema assessment recorded"]
+    return [finding.message for finding in assessment.findings]
+
+
+def validate_xml(
+    xml_text, package_name, service=None, expected_stage=STAGE_COMPLETED
+):
     if service is None:
         service = ValidationService()
     result = service.validate(
@@ -467,6 +509,35 @@ def validate_xml(xml_text, package_name, service=None):
             investor_scope=Investor.BOTH,
         )
     )
+    # IT-77: a data expectation is meaningful only if the stage matches.
+    # Without this check, a case expecting zero findings would pass
+    # whenever the schema gate blocked data validation.
+    assert result.data_validation_stage == expected_stage, (
+        f"{package_name}: expected data-validation stage {expected_stage}, "
+        f"received {result.data_validation_stage}; "
+        f"schema findings: {schema_messages(result)[:3]}"
+    )
+    if expected_stage == STAGE_SCHEMA_GATE:
+        assert result.schema_assessment is not None, (
+            f"{package_name}: schema assessment must be recorded"
+        )
+        assert result.schema_assessment.well_formed, (
+            f"{package_name}: the constructed XML must be well formed"
+        )
+        assert not result.schema_assessment.schema_valid, (
+            f"{package_name}: expected a schema rejection"
+        )
+        assert result.schema_assessment.findings, (
+            f"{package_name}: a schema rejection must report findings"
+        )
+        assert not result.passed, (
+            f"{package_name}: a schema rejection must not pass"
+        )
+        assert not result.findings, (
+            f"{package_name}: no data findings may be produced when the "
+            f"schema gate blocks data validation: {describe(result.findings)}"
+        )
+        return result
     schema_failures = [
         finding
         for finding in result.findings
@@ -599,6 +670,62 @@ def test_rdf_missing_element_produces_expected_finding(case):
         )
 
 
+XSD = "http://www.w3.org/2001/XMLSchema"
+_SCHEMA_CHILD_ORDER = {}
+
+
+def schema_child_order(context):
+    """Return the governed xsd:sequence of child names for a context.
+
+    Derived from the governed UAD XML Schema, so that elements the
+    harness creates are placed where the schema allows them.
+    """
+    context_name = context.tag.rsplit("}", 1)[-1]
+    if context_name not in _SCHEMA_CHILD_ORDER:
+        schema = ET.parse(UAD36_SCHEMA_PATH).getroot()
+        complex_types = [
+            node
+            for node in schema.findall(f"{{{XSD}}}complexType")
+            if node.get("name") == context_name
+        ]
+        assert len(complex_types) == 1, (
+            f"Expected one governed complexType named {context_name}, "
+            f"found {len(complex_types)}"
+        )
+        sequences = complex_types[0].findall(f"{{{XSD}}}sequence")
+        assert len(sequences) == 1, (
+            f"{context_name}: expected one xsd:sequence"
+        )
+        names = [
+            child.get("name")
+            for child in sequences[0].findall(f"{{{XSD}}}element")
+        ]
+        assert all(names) and len(set(names)) == len(names), (
+            f"{context_name}: expected uniquely named sequence elements"
+        )
+        _SCHEMA_CHILD_ORDER[context_name] = names
+    return _SCHEMA_CHILD_ORDER[context_name]
+
+
+def schema_position(context, tag):
+    """Index at which a new child must be inserted in schema order."""
+    order = schema_child_order(context)
+    local = tag.rsplit("}", 1)[-1]
+    assert local in order, (
+        f"{local} is not a governed child of "
+        f"{context.tag.rsplit('}', 1)[-1]}"
+    )
+    rank = order.index(local)
+    for index, child in enumerate(context):
+        child_local = child.tag.rsplit("}", 1)[-1]
+        assert child_local in order, (
+            f"Unexpected baseline child {child_local}"
+        )
+        if order.index(child_local) > rank:
+            return index
+    return len(context)
+
+
 def set_context_state(
     context, suite, trigger_value, state, value, allow_new_trigger=False
 ):
@@ -607,7 +734,11 @@ def set_context_state(
     assert len(triggers) <= 1, "Duplicate trigger elements"
     if not triggers:
         assert allow_new_trigger, "Expected one existing trigger"
-        trigger = ET.SubElement(context, suite["trigger_tag"])
+        # Insert in governed schema order, not at the end of the context.
+        trigger = ET.Element(suite["trigger_tag"])
+        context.insert(
+            schema_position(context, suite["trigger_tag"]), trigger
+        )
     else:
         trigger = triggers[0]
 
@@ -619,11 +750,6 @@ def set_context_state(
 
     existing = context.findall(suite["target_tag"])
     assert len(existing) <= 1, "Duplicate dependent elements"
-    position = (
-        list(context).index(existing[0])
-        if existing
-        else list(context).index(trigger) + 1
-    )
     for target in existing:
         context.remove(target)
 
@@ -633,7 +759,10 @@ def set_context_state(
             target.text = value
         elif state == T.Nil:
             target.set(NIL_ATTRIBUTE, "true")
-        context.insert(position, target)
+        # Insert in governed schema order, not next to the trigger.
+        context.insert(
+            schema_position(context, suite["target_tag"]), target
+        )
 
     # Verify the constructed input before calling production code.
     triggers = context.findall(suite["trigger_tag"])
@@ -686,7 +815,8 @@ def conditional_xml(suite, case):
 )
 def test_rdf_conditional_required_data(suite, case):
     result = validate_xml(
-        conditional_xml(suite, case), case["id"] + ".xml"
+        conditional_xml(suite, case), case["id"] + ".xml",
+        expected_stage=case["stage"],
     )
     check_conditional_result(result, suite, case)
 
@@ -763,7 +893,8 @@ def test_rdf_context_isolation(suite, case):
 
     for _ in range(suite["repeat_count"]):
         result = validate_xml(
-            xml_text, case["id"] + ".xml", service=service
+            xml_text, case["id"] + ".xml", service=service,
+            expected_stage=case["stage"],
         )
         check_conditional_result(result, suite, case)
         signature = ordered_finding_signatures(result)
