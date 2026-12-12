@@ -19,6 +19,7 @@ from app.api.customer_validation_entry import (
 from app.services.account_cycle_validation import (
     ROOT,
     CycleStore,
+    UndeliveredValidation,
     submit_new_cycle,
 )
 from app.services.validation import validation_service
@@ -32,6 +33,8 @@ class NewCycleRequest(BaseModel):
     customer_account_id: str
     package_name: str
     xml_text: str
+    entitlement_id: str | None = None
+    clarifies_request_key: str | None = None
 
 
 def _authorized(request, account_id):
@@ -79,6 +82,8 @@ async def create_account_cycle(request: Request, customer_account_id: str):
             partial(
                 submit_new_cycle,
                 account_id=customer_account_id,
+                entitlement_id=payload.entitlement_id,
+                clarifies_request_key=payload.clarifies_request_key,
                 actor_id=context["user_account_id"],
                 package_name=payload.package_name,
                 content=payload.xml_text.encode("utf-8"),
@@ -91,11 +96,12 @@ async def create_account_cycle(request: Request, customer_account_id: str):
         raise HTTPException(402, str(error))
     except ValueError as error:
         raise HTTPException(409, str(error))
+    except UndeliveredValidation as error:
+        raise HTTPException(503, str(error)) from error
     except Exception:
         raise HTTPException(
             503,
-            "Validation could not complete. Any execution credit "
-            "was restored; inspect cycle history.",
+            "Validation could not complete. Check cycle history and credit balance before retrying.",
         )
 
     return {

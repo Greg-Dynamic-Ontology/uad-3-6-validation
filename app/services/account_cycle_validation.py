@@ -9,6 +9,9 @@ from pathlib import Path
 from threading import RLock
 from types import SimpleNamespace
 from uuid import uuid4
+from xml.etree import ElementTree as ET
+
+from app.services.validation import NAMESPACE
 
 from rdflib import Graph, RDF, RDFS
 
@@ -103,6 +106,97 @@ def current_coverage():
     }
 
 
+def _usage(db, grant):
+    completed = db.execute(
+        """SELECT COUNT(*) FROM cv_results r JOIN cv_entitled_cycles c USING(cycle_id)
+           WHERE c.entitlement_id=?
+             AND json_extract(r.document, '$.validation_run.data_validation_stage') = 'COMPLETED'""",
+        (grant["entitlement_id"],),
+    ).fetchone()[0]
+    limit = grant["initial_validation_limit"] + grant["resubmission_limit"]
+    return {
+        "entitlement_id": grant["entitlement_id"],
+        "policy_id": grant["policy_id"],
+        "completed_count": completed,
+        "remaining_included_validations": limit - completed,
+    }
+
+
+ADDRESS_VERSION = "IT-87-address-v1"
+
+
+class AddressConflict(ValueError):
+    """A linked revision needs subject address correction."""
+
+
+def _subject_hash(content, version):
+    if version != ADDRESS_VERSION:
+        raise ValueError("Unsupported subject address normalization version.")
+    try:
+        root = ET.fromstring(content.decode("utf-8-sig"))
+    except (ET.ParseError, UnicodeError) as error:
+        raise ValueError("Cannot verify the subject property.") from error
+    ns = {"u": NAMESPACE}
+    subjects = root.findall(".//u:PROPERTY[@ValuationUseType='SubjectProperty']", ns)
+    if len(subjects) != 1:
+        raise AddressConflict("Exactly one subject property with one primary address is required.")
+    subject = subjects[0]
+    groups = subject.findall("u:ADDITIONAL_ADDRESSES", ns)
+    alternates = subject.findall("u:ADDITIONAL_ADDRESSES/u:ADDITIONAL_ADDRESS", ns)
+    if len(groups) > 1 or len(alternates) > 8 or subject.findall("u:ADDITIONAL_ADDRESS", ns):
+        raise AddressConflict("Use one alternate address list with at most eight addresses.")
+    addresses = subject.findall("u:ADDRESS", ns)
+    if len(addresses) != 1 or not addresses[0].findtext(f"{{{NAMESPACE}}}AddressLineText", "").strip():
+        raise AddressConflict("An unambiguous subject address is required.")
+    # Preserve field names and multiplicity, ignoring case, spacing and field order.
+    fields = sorted(
+        (node.tag, " ".join((node.text or "").casefold().split()))
+        for node in addresses[0].iter() if node is not addresses[0]
+    )
+    canonical = json.dumps([version, fields], separators=(",", ":"))
+    return sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _revision_cycle(db, account_id, entitlement_id, content):
+    # Caller holds BEGIN IMMEDIATE until the new running attempt is committed.
+    grant = db.execute(
+        """SELECT * FROM cv_validation_entitlements WHERE account_id=?
+           AND entitlement_id=? AND reversed_at IS NULL AND policy_id='IT-87'""",
+        (account_id, entitlement_id),
+    ).fetchone()
+    if not grant:
+        raise ValueError("No matching active entitlement for this account.")
+    if _usage(db, grant)["remaining_included_validations"] <= 0:
+        raise ValueError("Allowance exhausted. Authorize a new paid validation.")
+    version = grant["address_normalization_version"]
+    expected = grant["subject_address_hash"]
+    if version is None and expected is None:
+        # Legacy grants keep their original XML comparison without rewriting history.
+        original = db.execute(
+            "SELECT content FROM cv_submissions WHERE cycle_id=? ORDER BY rowid LIMIT 1",
+            (grant["initial_cycle_id"],),
+        ).fetchone()
+        if not original:
+            raise ValueError("Original subject address unavailable.")
+        version = "IT-87-address-v1"
+        expected = _subject_hash(original[0], version)
+    if not expected or expected != _subject_hash(content, version):
+        raise AddressConflict("The subject address requires review before resubmission.")
+    open_cycle = None
+    for row in db.execute(
+        """SELECT c.cycle_id, a.state FROM cv_entitled_cycles c
+           JOIN account_validation_cycles a ON a.validation_cycle_id=c.cycle_id
+           WHERE c.entitlement_id=? AND a.customer_account_id=?""",
+        (entitlement_id, account_id),
+    ):
+        repo = Repository(db, row["cycle_id"])
+        if repo.get_active_for_cycle(row["cycle_id"]):
+            raise ValueError("An execution is already in progress for this entitlement.")
+        if row["state"] == "open":
+            open_cycle = repo.get_by_id(row["cycle_id"])
+    return open_cycle
+
+
 class CycleStore:
     def __init__(self, store=None):
         self.store = store or CustomerValidationStore()
@@ -145,10 +239,43 @@ class CycleStore:
                         REFERENCES entry_accounts(customer_account_id),
                     payment_id TEXT NOT NULL,
                     remaining INTEGER NOT NULL CHECK(remaining >= 0));
+                CREATE TABLE IF NOT EXISTS cv_validation_entitlements (
+                    entitlement_id TEXT PRIMARY KEY NOT NULL,
+                    account_id TEXT NOT NULL REFERENCES entry_accounts(customer_account_id),
+                    initial_cycle_id TEXT NOT NULL UNIQUE REFERENCES cv_cycles(cycle_id),
+                    credit_lot_id TEXT NOT NULL REFERENCES cv_credit_lots(lot_id),
+                    policy_id TEXT NOT NULL,
+                    initial_validation_limit INTEGER NOT NULL CHECK(initial_validation_limit > 0),
+                    resubmission_limit INTEGER NOT NULL CHECK(resubmission_limit >= 0),
+                    authorized_at TEXT NOT NULL,
+                    reversed_at TEXT);
+                CREATE TABLE IF NOT EXISTS cv_address_conflicts (
+                    account_id TEXT NOT NULL,
+                    request_key TEXT NOT NULL,
+                    request_digest TEXT NOT NULL,
+                    entitlement_id TEXT NOT NULL REFERENCES cv_validation_entitlements(entitlement_id),
+                    rejected_at TEXT NOT NULL,
+                    resolved_submission_id TEXT,
+                    PRIMARY KEY(account_id, request_key));
+                CREATE TABLE IF NOT EXISTS cv_successor_cycles (
+                    cycle_id TEXT PRIMARY KEY REFERENCES cv_cycles(cycle_id),
+                    entitlement_id TEXT NOT NULL REFERENCES cv_validation_entitlements(entitlement_id));
+                CREATE INDEX IF NOT EXISTS cv_successor_entitlement
+                    ON cv_successor_cycles(entitlement_id);
+                CREATE VIEW IF NOT EXISTS cv_entitled_cycles AS
+                    SELECT initial_cycle_id AS cycle_id, entitlement_id
+                    FROM cv_validation_entitlements
+                    UNION ALL SELECT cycle_id, entitlement_id FROM cv_successor_cycles;
                 CREATE TABLE IF NOT EXISTS cv_credit_history (
                     event_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     document TEXT NOT NULL);
             """)
+            # Serialize discovery and addition for concurrent first requests.
+            db.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(cv_validation_entitlements)")}
+            for column in ("address_normalization_version", "subject_address_hash"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE cv_validation_entitlements ADD COLUMN {column} TEXT")
 
     def available_credits(self, account_id):
         with self.store.connection() as db:
@@ -170,6 +297,7 @@ class CycleStore:
             ).fetchone():
                 return None
 
+            db.execute("BEGIN")
             owned = db.execute(
                 "SELECT 1 FROM account_validation_cycles "
                 "WHERE validation_cycle_id=? AND customer_account_id=?",
@@ -214,7 +342,16 @@ class CycleStore:
                     (cycle_id,),
                 )
             ]
+            grant = None
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='cv_entitled_cycles'").fetchone():
+                grant = db.execute(
+                    """SELECT e.* FROM cv_entitled_cycles c
+                       JOIN cv_validation_entitlements e USING(entitlement_id)
+                       WHERE c.cycle_id=? AND e.account_id=? AND e.reversed_at IS NULL""",
+                    (cycle_id, account_id),
+                ).fetchone()
             return {
+                **({"entitlement": _usage(db, grant)} if grant else {}),
                 "cycle": cycle,
                 "submissions": submissions,
                 "attempts": attempts,
@@ -308,7 +445,7 @@ class Repository:
                 encoded(
                     {
                         **asdict(submission),
-                        "package_name": self.artifact.report_id,
+                        "package_name": self.artifact.package_name,
                     }
                 ),
                 self.artifact.content,
@@ -344,6 +481,12 @@ class Repository:
 
     def save_result(self, result):
         self.result = result
+
+    def append_result_history(self, cycle_id, result_id):
+        self.event("history", {"result_id": result_id, "effective_at": now().isoformat()})
+
+    def notify_validation_passed(self, cycle_id, result_id, message):
+        self.event("notification", {"result_id": result_id, "message": message})
 
     def publish(self, event):
         self.event("credit", asdict(event))
@@ -443,8 +586,13 @@ def _coverage_for_recorded_result(run, selected_coverage):
     return selected_coverage
 
 
+class UndeliveredValidation(RuntimeError):
+    """An operational failure whose credit disposition has committed."""
+
+
 def submit_new_cycle(
-    *, account_id, actor_id, package_name, content, request_key
+    *, account_id, actor_id, package_name, content, request_key, entitlement_id=None,
+    clarifies_request_key=None,
 ):
     """Commit acceptance, execute validation, and retain its actual outcome."""
     store = CycleStore()
@@ -452,7 +600,14 @@ def submit_new_cycle(
     request_digest = sha256(
         package_name.encode() + b"\0" + content
     ).hexdigest()
+    if entitlement_id is not None:
+        request_digest = sha256(encoded([entitlement_id, request_digest]).encode()).hexdigest()
+    if clarifies_request_key is not None:
+        if not entitlement_id or not clarifies_request_key.strip():
+            raise ValueError("Address clarification requires an entitlement and a rejected request.")
+        request_digest = sha256(encoded([request_digest, clarifies_request_key]).encode()).hexdigest()
     cycle_id = str(uuid4())
+    correction = None
 
     with store.store.connection() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -468,24 +623,83 @@ def submit_new_cycle(
                 )
             return existing[1]
 
-        lot_row = db.execute(
-            "SELECT lot_id,account_id,payment_id,remaining FROM cv_credit_lots "
-            "WHERE account_id=? AND remaining>0 ORDER BY rowid LIMIT 1",
-            (account_id,),
+        conflict = db.execute(
+            "SELECT request_digest FROM cv_address_conflicts WHERE account_id=? AND request_key=?",
+            (account_id, request_key),
         ).fetchone()
-        if not lot_row:
-            raise PermissionError(
-                "An available account validation credit is required "
-                "to start a new cycle."
-            )
+        if conflict:
+            if conflict[0] != request_digest:
+                raise ValueError("Request key already identifies a different address conflict.")
+            raise AddressConflict("The subject address requires correction with a new request key.")
+
+        if entitlement_id is not None:
+            if clarifies_request_key is not None:
+                pending = db.execute(
+                    """SELECT json_extract(s.document, '$.report_id') AS report_id
+                       FROM cv_address_conflicts f
+                       JOIN cv_validation_entitlements e
+                         ON e.entitlement_id=f.entitlement_id AND e.account_id=f.account_id
+                       JOIN cv_submissions s ON s.cycle_id=e.initial_cycle_id
+                       WHERE f.account_id=? AND f.entitlement_id=? AND f.request_key=?
+                         AND f.resolved_submission_id IS NULL
+                       ORDER BY s.rowid LIMIT 1""",
+                    (account_id, entitlement_id, clarifies_request_key),
+                ).fetchone()
+                if not pending or not pending["report_id"]:
+                    raise ValueError("No matching unresolved subject address conflict.")
+            try:
+                correction = _revision_cycle(db, account_id, entitlement_id, content)
+            except AddressConflict:
+                # No paid state has been created. Retain only the rejected request identity.
+                db.execute(
+                    """INSERT INTO cv_address_conflicts
+                       (account_id, request_key, request_digest, entitlement_id, rejected_at)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (account_id, request_key, request_digest, entitlement_id, now().isoformat()),
+                )
+                db.commit()
+                raise
+            if correction:
+                cycle_id = correction.validation_cycle_id
+        else:
+            lot_row = db.execute(
+                "SELECT lot_id,account_id,payment_id,remaining FROM cv_credit_lots "
+                "WHERE account_id=? AND remaining>0 ORDER BY rowid LIMIT 1",
+                (account_id,),
+            ).fetchone()
+            if not lot_row:
+                raise PermissionError(
+                    "An available account validation credit is required "
+                    "to start a new cycle."
+                )
+
+            subject_hash = _subject_hash(content, ADDRESS_VERSION)
 
         repo = Repository(db, cycle_id)
-        artifact = SimpleNamespace(report_id=package_name, content=content)
-        lifecycle.create_pending_validation_cycle(
-            account_id, actor_id, artifact, lambda: cycle_id, now, repo
+        # A clarification can start a successor after a pass. Keep the original
+        # appraisal identity even if the corrected upload was renamed.
+        report_id = correction.report_id if correction else package_name
+        if clarifies_request_key is not None:
+            if correction and correction.report_id != pending["report_id"]:
+                raise ValueError("Address clarification cannot change appraisal identity.")
+            report_id = pending["report_id"]
+        artifact = SimpleNamespace(
+            report_id=report_id,
+            package_name=package_name,
+            content=content,
         )
+        if correction:
+            accept = lifecycle.accept_corrected_report_submission
+        else:
+            lifecycle.create_pending_validation_cycle(
+                account_id, actor_id, artifact, lambda: cycle_id, now, repo
+            )
+            if entitlement_id is not None:
+                db.execute("INSERT INTO cv_successor_cycles VALUES (?, ?)",
+                           (cycle_id, entitlement_id))
+            accept = lifecycle.accept_report_submission
         repo.submission_id = str(uuid4())
-        submission = lifecycle.accept_report_submission(
+        submission = accept(
             cycle_id,
             artifact,
             lambda: repo.submission_id,
@@ -501,26 +715,56 @@ def submit_new_cycle(
             lambda attempt: None,
             repo,
         )
-        credit_lot = ValidationCreditLot(*lot_row)
-        credits = CreditRepository(db)
-        consume_validation_credit(credit_lot, actor_id, credits, credits)
+        if entitlement_id is None:
+            credit_lot = ValidationCreditLot(*lot_row)
+            credits = CreditRepository(db)
+            # The account-scoped retry check above runs under the same write lock.
+            # Commit the original grant, debit and request identity together.
+            db.execute(
+                """INSERT INTO cv_validation_entitlements
+                   (entitlement_id, account_id, initial_cycle_id, credit_lot_id,
+                    policy_id, initial_validation_limit, resubmission_limit, authorized_at,
+                    address_normalization_version, subject_address_hash)
+                   VALUES (?, ?, ?, ?, 'IT-87', 1, 10, ?, ?, ?)""",
+                (str(uuid4()), account_id, cycle_id, credit_lot.validation_credit_lot_id,
+                 now().isoformat(), ADDRESS_VERSION, subject_hash),
+            )
+            consume_validation_credit(credit_lot, actor_id, credits, credits)
+        if clarifies_request_key is not None:
+            # The write lock covers the pending check, independent address match and audit.
+            db.execute(
+                """UPDATE cv_address_conflicts SET resolved_submission_id=?
+                   WHERE account_id=? AND entitlement_id=? AND request_key=?""",
+                (submission.validation_submission_id, account_id, entitlement_id, clarifies_request_key),
+            )
+            repo.event("address_clarification", {
+                "entitlement_id": entitlement_id,
+                "actor_id": actor_id,
+                "clarifies_request_key": clarifies_request_key,
+                "submission_id": submission.validation_submission_id,
+                "effective_at": now().isoformat(),
+            })
         db.execute(
             "INSERT INTO cv_requests VALUES(?,?,?,?)",
             (account_id, request_key, request_digest, cycle_id),
         )
 
     # Acceptance and the running attempt are durable before execution starts.
+    failure_reason = "Validation coverage could not be loaded."
     try:
         with _ENGINE_LOCK:
             load_required_rules.cache_clear()
             selected_coverage = current_coverage()
+            failure_reason = "The submitted XML could not be decoded."
             xml_text = content.decode("utf-8-sig")
+            failure_reason = "The validation engine did not return a result."
             run = validation_service.validate(
                 ValidationRequest(
                     package_name=package_name,
                     xml_text=xml_text,
                 )
             )
+            failure_reason = "The validation result could not be verified against the submission and coverage."
             if current_coverage() != selected_coverage:
                 raise RuntimeError(
                     "Governed coverage changed during validation; "
@@ -543,15 +787,15 @@ def submit_new_cycle(
             run.schema_assessment is None
             or not run.schema_assessment.well_formed
         ):
-            raise ValueError(
-                "The report could not produce a complete actionable result. "
-                "Execution credit was restored."
-            )
+            failure_reason = "The report could not produce a complete actionable result."
+            raise ValueError(failure_reason)
 
+        failure_reason = "The validation result did not satisfy the required coverage."
         actual_coverage = _coverage_for_recorded_result(
             run, selected_coverage
         )
 
+        failure_reason = "The validation result could not be saved."
         with store.store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             repo = Repository(db, cycle_id)
@@ -589,9 +833,14 @@ def submit_new_cycle(
                     encoded(document),
                 ),
             )
-            lifecycle.apply_first_actionable_validation_result(
-                cycle_id, result, now, repo, repo
-            )
+            if correction:
+                lifecycle.apply_corrected_actionable_validation_result(
+                    cycle_id, result, repo, repo
+                )
+            else:
+                lifecycle.apply_first_actionable_validation_result(
+                    cycle_id, result, now, repo, repo
+                )
             db.execute(
                 "UPDATE cv_attempts SET document=? WHERE attempt_id=?",
                 (
@@ -599,37 +848,58 @@ def submit_new_cycle(
                     attempt.validation_attempt_id,
                 ),
             )
-    except Exception:
+    except Exception as error:
         with store.store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             repo = Repository(db, cycle_id)
-            lifecycle.cancel_pending_cycle_for_validation_service_failure(
-                cycle_id,
-                submission.validation_submission_id,
-                "Production validation could not complete; "
-                "no actionable result was issued.",
-                now,
-                repo,
-                repo,
-            )
-            db.execute(
-                "UPDATE cv_credit_lots SET remaining=remaining+1 WHERE lot_id=?",
-                (credit_lot.validation_credit_lot_id,),
-            )
-            CreditRepository(db).record(
-                event_type="validation_credit_restored",
-                validation_cycle_id=cycle_id,
-                customer_account_id=account_id,
-                actor_id=actor_id,
-                quantity=1,
-            )
+            if not correction:
+                lifecycle.cancel_pending_cycle_for_validation_service_failure(
+                    cycle_id,
+                    submission.validation_submission_id,
+                    "Production validation could not complete; "
+                    "no actionable result was issued.",
+                    now,
+                    repo,
+                    repo,
+                )
+            if entitlement_id is None:
+                db.execute(
+                    "UPDATE cv_credit_lots SET remaining=remaining+1 WHERE lot_id=?",
+                    (credit_lot.validation_credit_lot_id,),
+                )
+                # Preserve the original grant for audit when restoring its credit.
+                db.execute(
+                    """UPDATE cv_validation_entitlements SET reversed_at=?
+                       WHERE initial_cycle_id=? AND account_id=? AND reversed_at IS NULL""",
+                    (now().isoformat(), cycle_id, account_id),
+                )
+                CreditRepository(db).record(
+                    event_type="validation_credit_restored",
+                    validation_cycle_id=cycle_id,
+                    customer_account_id=account_id,
+                    actor_id=actor_id,
+                    quantity=1,
+                )
             db.execute(
                 "UPDATE cv_attempts SET document=? WHERE attempt_id=?",
                 (
-                    encoded({**asdict(attempt), "state": "failed"}),
+                    encoded({
+                        **asdict(attempt),
+                        "state": "failed",
+                        "failure_reason": failure_reason,
+                    }),
                     attempt.validation_attempt_id,
                 ),
             )
-        raise
+        # Only report compensation after its transaction has committed.
+        disposition = (
+            "The execution credit was restored."
+            if entitlement_id is None else
+            "No additional credit was charged. Your remaining allowance is unchanged."
+        )
+        message = f"{failure_reason} {disposition}"
+        if isinstance(error, ValueError):
+            raise ValueError(message) from error
+        raise UndeliveredValidation(message) from error
 
     return cycle_id

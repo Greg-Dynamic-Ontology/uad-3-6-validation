@@ -124,6 +124,8 @@ Feature: Onboard a customer by invitation
       And exactly N introductory form credits are granted to that customer account
       And the invitation is recorded as activated by that UAD user
       And the customer can reach the customer-account landing page
+      And the prospective customer has not previously received an introductory grant
+      And the prospective customer has supplied the remaining required data
 
     @IT-73R3S3
     Scenario Outline: Reject an unusable activation code
@@ -227,3 +229,58 @@ Feature: Onboard a customer by invitation
       And the credit ledger records N credits with reason "Invitation introductory grant"
       And the ledger entry identifies the invitation
       And the activation code is excluded from ordinary application logs
+
+
+  @IT-73R6
+  Rule: An invited customer must enter the remainder of required data on first sign-in
+
+    # Required data is derived from existing UAD rules, not newly invented:
+    #   user: display name and phone number (a verified phone is already
+    #   required for customer-account validation);
+    #   account (customer_accounts): account type solo or company, account
+    #   display name, primary contact name, primary contact email, and
+    #   company name for a company account. Contact telephone, postal
+    #   address and company website are optional.
+    # Open: whether the primary contact email defaults to the invited address,
+    # and whether phone verification must precede activation or only
+    # customer-account validation.
+
+    @IT-73R6S1
+    Scenario: Request the remaining required data on first sign-in
+      Given a prospective customer is signed in with the verified email address that received a pending invitation
+      And the customer has not completed customer onboarding
+      When the customer reaches invitation activation
+      Then the customer is asked for the remaining required user data
+      And the customer is asked for the required customer-account information
+      And no customer account, membership, or introductory credits are created yet
+
+    @IT-73R6S2
+    Scenario Outline: Explain missing required data
+      Given a prospective customer is signed in with the verified email address that received a pending invitation
+      And the customer has entered the matching activation code
+      But <missing_data> is missing
+      When the customer attempts to complete invitation activation
+      Then invitation activation is not completed
+      And the missing information is identified
+      And the customer can correct the information and try again
+      And the invitation remains pending
+      And no customer account, membership, or introductory credits are created
+
+      Examples:
+        | missing_data                                  |
+        | the customer's display name                   |
+        | the customer's phone number                   |
+        | the customer-account type                     |
+        | the customer-account display name             |
+        | the primary contact name                      |
+        | the primary contact email                     |
+        | the company name for a company account        |
+
+    @IT-73R6S3
+    Scenario: Require a verified phone number before customer-account validation
+      Given an invited customer has completed invitation activation
+      And the customer's phone number has not been verified
+      When the customer attempts customer-account validation
+      Then the customer is directed to verify the phone number
+      And the customer-account landing page remains available
+      And the introductory form credits remain unchanged
