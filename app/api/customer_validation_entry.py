@@ -25,6 +25,50 @@ from app.services.operating_modes import OperatingMode, determine_operating_mode
 router = APIRouter()
 
 
+@router.api_route("/invitations/onboard", methods=["GET", "HEAD"], response_class=HTMLResponse)
+def invitation_onboarding_page():
+    """Serve the same instructions for every link. Only explicit activation may redeem it."""
+    return HTMLResponse(
+        """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Your invitation | UAD 3.6 Validation</title>
+<style>
+body { margin: 0; background: #f3f7f6; color: #173738; font: 1.05rem/1.6 system-ui, sans-serif; }
+main { max-width: 34rem; margin: 8vh auto; background: white; padding: clamp(1.5rem, 5vw, 3rem);
+       border-top: 5px solid #11665b; }
+h1 { line-height: 1.15; letter-spacing: -.03em; }
+a { display: inline-block; padding: .7rem 1.25rem; background: #11584e; color: white;
+    border-radius: .4rem; font-weight: 600; }
+a:focus-visible { outline: 3px solid #995000; outline-offset: 4px; }
+</style>
+</head>
+<body>
+<main>
+<strong>UAD 3.6 Validation</strong>
+<h1>Your invitation</h1>
+<p>Sign in with an existing identity or create a new one. Use the
+<strong>email address that received this invitation</strong> and verify it when prompted.</p>
+<p>Keep the activation code in your invitation email private.
+Opening this page does not redeem the invitation, create a customer account or issue credits.</p>
+<a href="/login">Continue to sign in</a>
+</main>
+</body>
+</html>""",
+        headers={
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "X-Robots-Tag": "noindex, nofollow",
+            "Content-Security-Policy": (
+                "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; "
+                "frame-ancestors 'none'; form-action 'none'"
+            ),
+        },
+    )
+
+
 @router.get("/signed-out", response_class=HTMLResponse)
 def signed_out_return_page(request: Request):
     """Public destination; a direct visit never claims to perform sign-out."""
@@ -83,7 +127,7 @@ def _verified_identity(request: Request):
     return main._authenticated_workos_user(request, workos)
 
 
-def _account_context(request: Request) -> dict:
+def _account_context(request: Request, *, landing_only: bool = False) -> dict:
     identity = _verified_identity(request)
     if identity is None:
         raise HTTPException(401, "Sign in to use customer-account validation.")
@@ -92,7 +136,19 @@ def _account_context(request: Request) -> dict:
     if user is None:
         raise HTTPException(403, "The authenticated identity has no registered customer user link.")
     if not user["phone_verified"]:
-        raise HTTPException(403, "A verified phone number is required for account validation.")
+        if not landing_only:
+            raise HTTPException(403, "A verified phone number is required for account validation.")
+        # Do not infer an operating mode from an unverified number.
+        return {
+            "user_account_id": user["user_account_id"],
+            "display_name": user["display_name"],
+            "phone_verification_required": True,
+            "operating_mode": None,
+            "accounts": [
+                {**account, "can_validate": False}
+                for account in store.accounts_for_user(user["user_account_id"])
+            ],
+        }
     mode = determine_operating_mode(
         user["internal_phone_number"], _CallingCodePolicy(), _StandardModePolicy(),
     )
@@ -143,7 +199,7 @@ def start_customer_sign_in():
 
 @router.get("/account/context")
 def get_customer_account_context(request: Request):
-    return _account_context(request)
+    return _account_context(request, landing_only=True)
 
 
 @router.get("/validation-cycles")

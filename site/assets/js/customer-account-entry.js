@@ -26,6 +26,17 @@ document.addEventListener("DOMContentLoaded", async () => {
     user.dataset.userAccountId = context.user_account_id;
     user.textContent = `Signed in as ${context.display_name}`;
     const mode = document.getElementById("operating-mode");
+    if (context.phone_verification_required) {
+        mode.textContent = "Verify your phone number before running a customer-account validation.";
+        const list = document.getElementById("customer-validation-accounts");
+        for (const account of context.accounts) {
+            const item = document.createElement("li");
+            item.textContent = account.label;
+            list.append(item);
+        }
+        panel.hidden = false;
+        return;
+    }
     mode.dataset.operatingMode = context.operating_mode;
     mode.textContent = `${context.operating_mode} mode`;
     panel.hidden = false;
