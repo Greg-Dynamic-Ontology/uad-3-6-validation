@@ -54,13 +54,13 @@ def _setup(client, monkeypatch, destination):
     headers = {"Origin": origin, "Referer": origin + "/credit-packages",
                "Sec-Fetch-Site": "same-origin", "Idempotency-Key": "is2-r3-s1-checkout"}
     provider = Mock(name="configured_provider")
-    provider.merchant_environment = "is2-test"
+    provider.merchant_environment = "sandbox"
     provider.merchant_account_id = MERCHANT_ACCOUNT_ID
     provider.allowed_checkout_origins = (APPROVED,)
     provider.create_checkout.return_value = {
         "checkout_id": "is2-r3-s1-provider-checkout",
         "checkout_url": destination,
-        "merchant_environment": "is2-test",
+        "merchant_environment": "sandbox",
         "merchant_account_id": MERCHANT_ACCOUNT_ID,
     }
     monkeypatch.setattr(entry, "_checkout_provider", provider)

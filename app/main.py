@@ -1,8 +1,11 @@
 import json
 import logging
 import math
+import os
+import sys
 from decimal import Decimal
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from threading import Lock
 from urllib.parse import urlsplit
 from urllib.error import HTTPError, URLError
 from http.client import HTTPException as HttpProtocolError
@@ -10,7 +13,6 @@ from urllib.request import Request as HttpRequest
 
 from rdflib import Graph, Literal, Namespace, RDF
 from app.adapters import customer_rdf_store
-import os
 import re
 import traceback
 from urllib.parse import quote
@@ -19,15 +21,18 @@ from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from pydantic import BaseModel, ConfigDict
 from workos import WorkOSClient
 
 from app.api.routes import router
 from app.core.config import settings
 from app.services.user_accounts import UserAccount, create_user_account
+from app.api import customer_validation_entry
 from app.api.customer_validation_entry import router as customer_validation_entry_router
+from app.core.service_credentials import credentials_for, load_service_credentials
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -206,11 +211,76 @@ def verify_graphdb_availability(configuration_file: Path) -> None:
     logging.getLogger("uvicorn.error").info("GraphDB availability verified.")
 
 
+_credential_lock = Lock()
+
+
+@contextmanager
+def _active_credentials(application: FastAPI):
+    """Share one snapshot across overlapping lifespans of the same UAD app."""
+    state = application.state
+    with _credential_lock:
+        if not getattr(state, "_credential_users", 0):
+            state._credentials = load_service_credentials(
+                provider_configured=customer_validation_entry._checkout_provider is not None,
+            )
+            state._credential_users = 0
+        state._credential_users += 1
+    try:
+        yield state._credentials
+    finally:
+        with _credential_lock:
+            state._credential_users -= 1
+            if not state._credential_users:
+                del state._credentials
+
+
+def _disable_linux_memory_dumps() -> None:
+    """Prevent kernel core dumps even when the host pipes them to a collector."""
+    import ctypes
+
+    # Linux UAPI, <linux/prctl.h>. prctl takes an int and four unsigned longs.
+    pr_get_dumpable = 3
+    pr_set_dumpable = 4
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+    prctl.restype = ctypes.c_int
+    if prctl(pr_set_dumpable, 0, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "Cannot disable Linux core dumps")
+    if prctl(pr_get_dumpable, 0, 0, 0, 0) != 0:
+        raise RuntimeError("Linux process dump protection could not be verified.")
+
+
+def _protect_shared_process() -> None:
+    """Apply ADR-0024 before loading credentials into a shared worker."""
+    deployment = os.getenv("UAD_DEPLOYMENT_ENVIRONMENT", "local").strip().lower()
+    if deployment in {"local", "development", "test"}:
+        return
+    if deployment not in {"staging", "production"}:
+        raise RuntimeError("Invalid UAD_DEPLOYMENT_ENVIRONMENT. Check the deployment settings.")
+    if sys.platform != "linux":
+        raise RuntimeError("Shared UAD deployments require Linux core dump protection.")
+    try:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        if resource.getrlimit(resource.RLIMIT_CORE) != (0, 0):
+            raise RuntimeError("Core-file limits could not be verified.")
+        if os.name == "posix":
+            _disable_linux_memory_dumps()
+    except (ImportError, AttributeError, OSError, ValueError, RuntimeError) as error:
+        raise RuntimeError(
+            "UAD startup stopped. Verify Linux core dump protection for this worker."
+        ) from error
+
+
 @asynccontextmanager
 async def application_lifespan(application: FastAPI):
-    verify_graphdb_availability(application.state.startup_configuration_file)
-    async with _existing_lifespan(application):
-        yield
+    shared = os.getenv("UAD_DEPLOYMENT_ENVIRONMENT", "local").strip().lower() in {"staging", "production"}
+    _protect_shared_process()
+    with _active_credentials(application) as credentials:
+        verify_graphdb_availability(application.state.startup_configuration_file)
+        async with _existing_lifespan(application) as state:
+            yield {**(state or {}), "service_credentials": credentials, "shared_deployment": shared}
 
 
 app = FastAPI(title=settings.app_name, version="0.1.0")
@@ -252,7 +322,7 @@ def _authenticated_workos_user(
     workos: WorkOSClient,
 ) -> dict[str, object] | None:
     sealed_session = request.cookies.get(SESSION_COOKIE_NAME)
-    cookie_password = os.getenv("WORKOS_COOKIE_PASSWORD")
+    cookie_password = credentials_for(request).get("WORKOS_COOKIE_PASSWORD")
 
     if not sealed_session or not cookie_password:
         return None
@@ -288,10 +358,12 @@ async def protect_validation_with_workos_session(
         request.method == "POST"
         and request.url.path == "/validate/uad36"
     ):
-        client_id = os.getenv("WORKOS_CLIENT_ID")
-        redirect_uri = os.getenv("WORKOS_REDIRECT_URI")
+        client_id = credentials_for(request).get("WORKOS_CLIENT_ID")
+        redirect_uri = credentials_for(request).get("WORKOS_REDIRECT_URI")
 
-        if not client_id or not redirect_uri:
+        if not all((value or "").strip() for value in (
+            client_id, redirect_uri, credentials_for(request).get("WORKOS_API_KEY"), credentials_for(request).get("WORKOS_COOKIE_PASSWORD")
+        )):
             return JSONResponse(
                 status_code=503,
                 content={
@@ -302,7 +374,7 @@ async def protect_validation_with_workos_session(
             )
 
         workos = WorkOSClient(
-            api_key=os.getenv("WORKOS_API_KEY"),
+            api_key=credentials_for(request).get("WORKOS_API_KEY"),
             client_id=client_id,
         )
 
@@ -349,9 +421,9 @@ def complete_account_setup(
 ) -> dict[str, object] | JSONResponse:
     """Create an account or return the account already linked to this identity."""
 
-    api_key = os.getenv("WORKOS_API_KEY")
-    client_id = os.getenv("WORKOS_CLIENT_ID")
-    cookie_password = os.getenv("WORKOS_COOKIE_PASSWORD")
+    api_key = credentials_for(request).get("WORKOS_API_KEY")
+    client_id = credentials_for(request).get("WORKOS_CLIENT_ID")
+    cookie_password = credentials_for(request).get("WORKOS_COOKIE_PASSWORD")
 
     if not api_key or not client_id or not cookie_password:
         raise HTTPException(
@@ -474,6 +546,7 @@ def _callback_error_details(error: Exception, secrets: list[str]) -> str:
 
 @app.get("/auth/callback")
 def workos_authentication_callback(
+    request: Request,
     code: str | None = None,
 ):
     if not code:
@@ -482,9 +555,9 @@ def workos_authentication_callback(
             content={"detail": "An authentication code is required."},
         )
 
-    api_key = os.getenv("WORKOS_API_KEY")
-    client_id = os.getenv("WORKOS_CLIENT_ID")
-    cookie_password = os.getenv("WORKOS_COOKIE_PASSWORD")
+    api_key = credentials_for(request).get("WORKOS_API_KEY")
+    client_id = credentials_for(request).get("WORKOS_CLIENT_ID")
+    cookie_password = credentials_for(request).get("WORKOS_COOKIE_PASSWORD")
 
     if not api_key or not client_id or not cookie_password:
         return JSONResponse(
@@ -562,6 +635,61 @@ def workos_authentication_callback(
     return response
 
 
+class SharedErrorMiddleware:
+    """Keep unhandled HTTP failures private while preserving a support reference."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not scope.get("state", {}).get("shared_deployment"):
+            await self.app(scope, receive, send)
+            return
+
+        started = False
+
+        async def track_start(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, track_start)
+            return
+        except Exception:
+            # Do not forward exception text, request data or a raw traceback.
+            diagnostic_id = uuid4().hex
+            route = getattr(scope.get("route"), "name", None) or "unknown"
+            logging.getLogger("uad.errors").error(
+                "Unexpected request failure diagnostic_id=%s route=%s",
+                diagnostic_id, route, extra={"diagnostic_id": diagnostic_id},
+            )
+
+        if started:
+            # Headers have already been sent. Abort without chaining the original error.
+            raise RuntimeError(f"Response interrupted. Reference {diagnostic_id}") from None
+
+        headers = {"X-Diagnostic-ID": diagnostic_id, "Cache-Control": "no-store"}
+        detail = "UAD could not complete this request. Please give support the reference below."
+        if "text/html" in Request(scope).headers.get("accept", "").lower():
+            response = HTMLResponse(
+                "<!doctype html><html lang='en'><meta charset='utf-8'>"
+                "<title>Request could not be completed</title>"
+                f"<main><h1>Request could not be completed</h1><p>{detail}</p>"
+                f"<p>Reference <code>{diagnostic_id}</code></p></main></html>",
+                status_code=500, headers=headers,
+            )
+        else:
+            response = JSONResponse(
+                {"detail": detail, "diagnostic_id": diagnostic_id},
+                status_code=500, headers=headers,
+            )
+        await response(scope, receive, send)
+
+
+# Register last to cover failures in both the authentication middleware and routes.
+app.add_middleware(SharedErrorMiddleware)
 app.include_router(customer_validation_entry_router)
 app.include_router(router)
 app.mount(

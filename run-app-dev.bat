@@ -30,19 +30,13 @@ if errorlevel 1 (
     exit /b 1
 )
 
-REM Force credential prompts within this launcher only.
-REM SETLOCAL preserves the calling terminal's environment.
-set "WORKOS_CLIENT_ID="
-set "WORKOS_API_KEY="
-set "WORKOS_REDIRECT_URI=http://localhost:4000/auth/callback"
+REM Keep supplied values. The Python launcher prompts only for missing settings.
+if not defined WORKOS_REDIRECT_URI set "WORKOS_REDIRECT_URI=http://localhost:4000/auth/callback"
 
 echo Developer configuration selected.
 echo.
-echo Client ID: credential set 1 from mSecure.
-echo API key:   credential set 2 from mSecure.
-echo The API key prompt hides your input.
+echo Use mSecure for missing credentials. Secret prompts hide your input.
 echo.
-echo Callback: http://localhost:4000/auth/callback
 echo Application: http://localhost:4000/login
 echo.
 echo Keep this terminal open while using UAD.

@@ -174,3 +174,5 @@ def test_is_3_r2_s1_prevent_issuance_from_mismatched_payment_evidence(
         f"/credit-purchases/{purchase_id}/receipt", params={"customer_account_id": ACCOUNT_ID},
     )
     assert receipt.status_code == 409
+
+MERCHANT_ACCOUNT_ID = VerifiedCaptureProvider.merchant_account_id

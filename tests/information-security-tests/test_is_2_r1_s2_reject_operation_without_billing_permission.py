@@ -109,7 +109,7 @@ def test_is_2_r1_s2_reject_operation_without_billing_permission(
     CycleStore().initialize()
 
     provider = Mock(name="payment_provider")
-    provider.merchant_environment = "is2-test"
+    provider.merchant_environment = "sandbox"
     provider.merchant_account_id = MERCHANT_ACCOUNT_ID
     provider.create_checkout.return_value = {
         "checkout_id": "unexpected-is2-r1-s2-checkout",
@@ -117,7 +117,7 @@ def test_is_2_r1_s2_reject_operation_without_billing_permission(
             "https://payments.example.test/hosted/"
             "unexpected-is2-r1-s2-checkout"
         ),
-        "merchant_environment": "is2-test",
+        "merchant_environment": "sandbox",
         "merchant_account_id": MERCHANT_ACCOUNT_ID,
     }
     provider.allowed_checkout_origins = ("https://payments.example.test",)

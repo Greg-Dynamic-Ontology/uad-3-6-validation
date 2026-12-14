@@ -43,6 +43,12 @@ class CheckoutProvider:
 
 
 def _restart_worker(event_path):
+    # A new deployment receives its own credentials. Never depend on
+    # inheriting the original application's payment secrets.
+    os.environ["UAD_PAYMENT_ENVIRONMENT"] = "sandbox"
+    os.environ["UAD_PAYMENT_MERCHANT_ACCOUNT_ID"] = MERCHANT_ACCOUNT_ID
+    os.environ["UAD_PAYMENT_PROVIDER_API_KEY"] = "dummy-recovery-key"
+    os.environ["UAD_PAYMENT_NOTIFICATION_SIGNING_SECRET"] = "dummy-recovery-signing"
     from fastapi.testclient import TestClient
     from app.api import customer_validation_entry as entry
     from app import main

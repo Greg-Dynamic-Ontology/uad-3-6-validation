@@ -118,12 +118,12 @@ def test_is_2_r2_s2_reject_altered_accepted_purchase_terms(
     headers = {"Origin": origin, "Referer": origin + "/credit-packages",
                "Sec-Fetch-Site": "same-origin"}
     provider = Mock(name="payment_provider")
-    provider.merchant_environment = "is2-test"
+    provider.merchant_environment = "sandbox"
     provider.merchant_account_id = MERCHANT_ACCOUNT_ID
     provider.create_checkout.return_value = {
         "checkout_id": "is2-r2-s2-checkout",
         "checkout_url": "https://payments.example.test/hosted/is2-r2-s2",
-        "merchant_environment": "is2-test",
+        "merchant_environment": "sandbox",
         "merchant_account_id": MERCHANT_ACCOUNT_ID,
     }
     provider.allowed_checkout_origins = ("https://payments.example.test",)

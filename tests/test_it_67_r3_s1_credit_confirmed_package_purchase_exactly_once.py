@@ -163,3 +163,5 @@ def test_it_67_r3_s1_credit_confirmed_package_purchase_exactly_once(
     expect(amount).to_be_visible()
     assert Decimal(amount.inner_text().strip().removeprefix("$").replace(",", "")) == Decimal(price_cents) / 100
     assert _records() == (lots, history), "Reading the receipt must not issue credits."
+
+MERCHANT_ACCOUNT_ID = CaptureProvider.merchant_account_id

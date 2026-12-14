@@ -13,6 +13,9 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 
 from app.adapters.customer_validation_store import CustomerValidationStore
+from app.core.service_credentials import (
+    MERCHANT_SETTING, PAYMENT_ENVIRONMENT_SETTING, PAYMENT_KEY, SIGNING_SECRET, credentials_for,
+)
 from app.api.payment_request_security import require_same_origin_payment_request
 from app.api.checkout_destination_security import is_approved_checkout_destination
 from app.services.account_authorization import (
@@ -119,10 +122,10 @@ def _verified_identity(request: Request):
     if not request.cookies.get(main.SESSION_COOKIE_NAME):
         return None
     required = ("WORKOS_API_KEY", "WORKOS_CLIENT_ID", "WORKOS_COOKIE_PASSWORD")
-    if any(not os.environ.get(name) for name in required):
+    if any(not credentials_for(request).get(name, "").strip() for name in required):
         raise HTTPException(503, "Hosted sign-in is not configured in the running server.")
     workos = main.WorkOSClient(
-        api_key=os.environ["WORKOS_API_KEY"], client_id=os.environ["WORKOS_CLIENT_ID"],
+        api_key=credentials_for(request)["WORKOS_API_KEY"], client_id=credentials_for(request)["WORKOS_CLIENT_ID"],
     )
     return main._authenticated_workos_user(request, workos)
 
@@ -182,17 +185,17 @@ def _selected_account(context: dict, customer_account_id: str) -> dict:
 
 
 @router.get("/login")
-def start_customer_sign_in():
+def start_customer_sign_in(request: Request):
     from app import main
 
     required = ("WORKOS_API_KEY", "WORKOS_CLIENT_ID", "WORKOS_COOKIE_PASSWORD", "WORKOS_REDIRECT_URI")
-    if any(not os.environ.get(name) for name in required):
+    if any(not credentials_for(request).get(name, "").strip() for name in required):
         raise HTTPException(503, "Hosted sign-in is not configured in the running server.")
     workos = main.WorkOSClient(
-        api_key=os.environ["WORKOS_API_KEY"], client_id=os.environ["WORKOS_CLIENT_ID"],
+        api_key=credentials_for(request)["WORKOS_API_KEY"], client_id=credentials_for(request)["WORKOS_CLIENT_ID"],
     )
     authorization_url = workos.user_management.get_authorization_url(
-        provider="authkit", redirect_uri=os.environ["WORKOS_REDIRECT_URI"],
+        provider="authkit", redirect_uri=credentials_for(request)["WORKOS_REDIRECT_URI"],
     )
     return RedirectResponse(authorization_url, status_code=303)
 
@@ -239,11 +242,12 @@ def account_validation_page(request: Request, customer_account_id: str | None = 
     # This presentation marker grants no authorization; POST verifies again.
     if not customer_account_id:
         page_path = main.SITE_DIRECTORY / "validation" / "index.html"
-        client_id = os.environ.get("WORKOS_CLIENT_ID")
-        redirect_uri = os.environ.get("WORKOS_REDIRECT_URI")
-        if request.cookies.get(main.SESSION_COOKIE_NAME) and client_id and redirect_uri:
+        client_id = credentials_for(request).get("WORKOS_CLIENT_ID")
+        redirect_uri = credentials_for(request).get("WORKOS_REDIRECT_URI")
+        if (request.cookies.get(main.SESSION_COOKIE_NAME) and client_id and redirect_uri
+                and credentials_for(request).get("WORKOS_API_KEY") and credentials_for(request).get("WORKOS_COOKIE_PASSWORD")):
             workos = main.WorkOSClient(
-                api_key=os.environ.get("WORKOS_API_KEY"), client_id=client_id,
+                api_key=credentials_for(request).get("WORKOS_API_KEY"), client_id=client_id,
             )
             identity = main._authenticated_workos_user(request, workos)
             links = getattr(request.app.state, "workos_identity_account_links", {})
@@ -552,7 +556,6 @@ _checkout_provider = None
 # ADR-0024 rules 5 and 6 (IS-4R2S3): UAD_PAYMENT_ENVIRONMENT selects which
 # provider credentials are valid. Credentials that belong to another
 # environment are never substituted; the operation fails closed with 503.
-PAYMENT_ENVIRONMENT_SETTING = "UAD_PAYMENT_ENVIRONMENT"
 
 
 def _provider_failure(operation, error, **identifiers):
@@ -583,20 +586,24 @@ def _provider_failure(operation, error, **identifiers):
     return diagnostic_id
 
 
-def _payment_environment_mismatch(provider):
-    """Return True when the adapter's credentials belong to another environment.
+def _payment_configuration(request: Request):
+    """Return non-secret routing settings and credential availability only."""
+    return (
+        credentials_for(request).get(PAYMENT_ENVIRONMENT_SETTING, "").strip(),
+        credentials_for(request).get(MERCHANT_SETTING, "").strip(),
+        bool(credentials_for(request).get(PAYMENT_KEY, "").strip()),
+        bool(credentials_for(request).get(SIGNING_SECRET, "").strip()),
+    )
 
-    An unset setting keeps today's behavior; whether that must also fail
-    closed is an open IS-4R2S3 decision. The diagnostic names the setting
-    and the diagnostic id only, never a credential or configured value.
-    """
+
+def _payment_unavailable(request: Request, provider, *, notification=False):
     import logging
 
-    configured = os.environ.get(PAYMENT_ENVIRONMENT_SETTING)
-    if configured is None:
-        return False
-    if getattr(provider, "merchant_environment", None) == configured.strip():
-        return False
+    configured, merchant, has_key, has_signing_secret = _payment_configuration(request)
+    if configured in {"sandbox", "production"} and configured == getattr(provider, "merchant_environment", None):
+        if not merchant or merchant != getattr(provider, "merchant_account_id", None):
+            return True
+        return not (has_signing_secret if notification else has_key)
     diagnostic_id = uuid4().hex
     logging.getLogger("uad.payments").warning(
         "Payment operation prevented: provider credentials do not match %s; diagnostic_id=%s",
@@ -714,7 +721,7 @@ def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
         merchant_account_id = getattr(provider, "merchant_account_id", None)
         if not isinstance(merchant_account_id, str) or not merchant_account_id.strip():
             raise HTTPException(503, "The payment provider merchant account is not configured.")
-        if _payment_environment_mismatch(provider):
+        if _payment_unavailable(request, provider):
             raise HTTPException(503, "The payment provider is not configured for this environment.")
         quote = _stored_quote(db, payload.quote_id, payload.customer_account_id)
         now = _quote_now()
@@ -847,7 +854,7 @@ async def receive_payment_notification(request: Request):
         return _reject_payment_notification()
     provider = _checkout_provider
     verifier = getattr(provider, "verify_notification", None)
-    if not callable(verifier):
+    if not callable(verifier) or _payment_unavailable(request, provider, notification=True):
         return JSONResponse({
             "detail": "Payment notification verification is not configured.",
         }, status_code=503, headers={"Cache-Control": "no-store"})
@@ -1227,7 +1234,7 @@ def reconcile_credit_purchase(
     if not checkout_id:
         raise HTTPException(409, "The purchase has no recorded checkout to reconcile.")
     verifier = getattr(_checkout_provider, "verify_payment", None)
-    if not callable(verifier):
+    if not callable(verifier) or _payment_unavailable(request, _checkout_provider):
         raise HTTPException(503, "Provider payment reconciliation is not configured.")
     try:
         payment = verifier(checkout_id=checkout_id)
@@ -1311,15 +1318,15 @@ def sign_out(request: Request):
     sealed = request.cookies.get(main.SESSION_COOKIE_NAME)
     if sealed:
         required = ("WORKOS_API_KEY", "WORKOS_CLIENT_ID", "WORKOS_COOKIE_PASSWORD")
-        if any(not os.environ.get(name) for name in required):
+        if any(not credentials_for(request).get(name, "").strip() for name in required):
             raise HTTPException(503, "Hosted sign-out is not configured.")
         try:
             workos = main.WorkOSClient(
-                api_key=os.environ["WORKOS_API_KEY"],
-                client_id=os.environ["WORKOS_CLIENT_ID"],
+                api_key=credentials_for(request)["WORKOS_API_KEY"],
+                client_id=credentials_for(request)["WORKOS_CLIENT_ID"],
             )
             session = workos.user_management.load_sealed_session(
-                session_data=sealed, cookie_password=os.environ["WORKOS_COOKIE_PASSWORD"],
+                session_data=sealed, cookie_password=credentials_for(request)["WORKOS_COOKIE_PASSWORD"],
             )
             authentication = session.authenticate()
             if authentication.authenticated:

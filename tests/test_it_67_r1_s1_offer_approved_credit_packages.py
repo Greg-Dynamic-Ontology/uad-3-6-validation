@@ -34,8 +34,16 @@ IDENTITY_ID = "it67-r1-s1-external-identity"
 
 
 @pytest.fixture
-def billing_client(tmp_path, monkeypatch):
+def billing_client(tmp_path, monkeypatch, request):
     """Supply the Given: an active account and authorized billing administrator."""
+    # IS-8R1S2: supply isolated sandbox settings before application startup.
+    # Explicit environment-selection fixtures own their own mode and merchant.
+    if "configured_environment" not in request.fixturenames:
+        monkeypatch.setenv("UAD_PAYMENT_ENVIRONMENT", "sandbox")
+        monkeypatch.setenv("UAD_PAYMENT_MERCHANT_ACCOUNT_ID",
+                           getattr(request.module, "MERCHANT_ACCOUNT_ID", "catalog-only"))
+    monkeypatch.setenv("UAD_PAYMENT_PROVIDER_API_KEY", "dummy-provider-key")
+    monkeypatch.setenv("UAD_PAYMENT_NOTIFICATION_SIGNING_SECRET", "dummy-signing-secret")
     store_path = tmp_path / "customer-validation.sqlite3"
     monkeypatch.setenv("UAD_CUSTOMER_STORE", str(store_path))
     store = CustomerValidationStore()

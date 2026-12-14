@@ -93,6 +93,7 @@ def configured_environment(request, monkeypatch):
     Requested before billing_client so the setting exists when UAD starts.
     """
     monkeypatch.setenv(SETTING, request.param)
+    monkeypatch.setenv("UAD_PAYMENT_MERCHANT_ACCOUNT_ID", f"is4-r2s3-{request.param}-merchant")
     return request.param
 
 
