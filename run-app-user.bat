@@ -27,8 +27,9 @@ echo     http://localhost:4000/login
 echo.
 
 ".venv\Scripts\python.exe" -B "utilities\customer-validation\run_server.py"
+set "uad_exit_code=%ERRORLEVEL%"
 
 echo.
 echo Server stopped.
 pause
-endlocal
+endlocal & exit /b %uad_exit_code%

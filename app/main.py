@@ -1,12 +1,14 @@
 import json
 import logging
+import math
+from decimal import Decimal
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 from urllib.error import HTTPError, URLError
 from http.client import HTTPException as HttpProtocolError
 from urllib.request import Request as HttpRequest
 
-from rdflib import Graph, Namespace, RDF
+from rdflib import Graph, Literal, Namespace, RDF
 from app.adapters import customer_rdf_store
 import os
 import re
@@ -89,7 +91,7 @@ def _graphdb_http_failure_category(status: int) -> str:
 
 
 def verify_graphdb_availability(configuration_file: Path) -> None:
-    """Verify the deployment's graph service once, without exposing raw errors."""
+    """Verify the deployment's graph service within configured bounds, without exposing raw errors."""
     cfg = Namespace("https://dynamicontology.com/uad36/configuration#")
     try:
         graph = Graph().parse(configuration_file, format="turtle")
@@ -127,39 +129,72 @@ def verify_graphdb_availability(configuration_file: Path) -> None:
             "without credentials, query parameters, or fragments."
         ) from None
 
+    def numeric_setting(predicate, requirement):
+        values = list(graph.objects(configurations[0], predicate))
+        if len(values) == 1 and isinstance(values[0], Literal):
+            value = values[0].toPython()
+            if type(value) in (int, float, Decimal):
+                return value
+        raise RuntimeError(requirement)
+
+    timeout_error = (
+        "Expected exactly one cfg:graphdbStartupTimeoutSeconds value. "
+        "Set a positive finite numeric timeout in seconds."
+    )
+    try:
+        timeout = float(numeric_setting(cfg.graphdbStartupTimeoutSeconds, timeout_error))
+    except (OverflowError, ValueError):
+        raise RuntimeError(timeout_error) from None
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise RuntimeError(timeout_error)
+
+    attempts_error = (
+        "Expected exactly one cfg:graphdbStartupMaxAttempts value. "
+        "Set a positive integer attempt limit."
+    )
+    attempts = numeric_setting(cfg.graphdbStartupMaxAttempts, attempts_error)
+    if type(attempts) is not int or attempts <= 0:
+        raise RuntimeError(attempts_error)
+
     request = HttpRequest(
         endpoint + "/repositories",
         headers={"Accept": "application/sparql-results+json"},
         method="GET",
     )
-    category = None
-    try:
-        with customer_rdf_store.urlopen(request, timeout=5) as response:
-            if response.status != 200:
-                category = _graphdb_http_failure_category(response.status)
-            else:
-                payload = json.loads(response.read())
-                valid_payload = (
-                    isinstance(payload, dict)
-                    and isinstance(payload.get("head"), dict)
-                    and isinstance(payload["head"].get("vars"), list)
-                    and "id" in payload["head"]["vars"]
-                    and isinstance(payload.get("results"), dict)
-                    and isinstance(payload["results"].get("bindings"), list)
-                )
-                if not valid_payload:
-                    category = "unexpected response"
-    except HTTPError as error:
-        category = _graphdb_http_failure_category(error.code)
-        error.close()
-    except TimeoutError:
-        category = "timeout"
-    except URLError as error:
-        category = "timeout" if isinstance(error.reason, TimeoutError) else "connection failed"
-    except (ConnectionError, OSError):
-        category = "connection failed"
-    except (ValueError, HttpProtocolError):
-        category = "unexpected response"
+    for _ in range(attempts):
+        category = None
+        try:
+            with customer_rdf_store.urlopen(request, timeout=timeout) as response:
+                if response.status != 200:
+                    category = _graphdb_http_failure_category(response.status)
+                else:
+                    payload = json.loads(response.read())
+                    valid_payload = (
+                        isinstance(payload, dict)
+                        and isinstance(payload.get("head"), dict)
+                        and isinstance(payload["head"].get("vars"), list)
+                        and "id" in payload["head"]["vars"]
+                        and isinstance(payload.get("results"), dict)
+                        and isinstance(payload["results"].get("bindings"), list)
+                    )
+                    if not valid_payload:
+                        category = "unexpected response"
+        except HTTPError as error:
+            category = _graphdb_http_failure_category(error.code)
+            error.close()
+        except OverflowError:
+            raise RuntimeError(timeout_error) from None
+        except TimeoutError:
+            category = "timeout"
+        except URLError as error:
+            category = "timeout" if isinstance(error.reason, TimeoutError) else "connection failed"
+        except (ConnectionError, OSError):
+            category = "connection failed"
+        except (ValueError, HttpProtocolError):
+            category = "unexpected response"
+
+        if category not in {"timeout", "connection failed", "service unavailable"}:
+            break
 
     if category is not None:
         # Fixed category and validated endpoint only. Never include server

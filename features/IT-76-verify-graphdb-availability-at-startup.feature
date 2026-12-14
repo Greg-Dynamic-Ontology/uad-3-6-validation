@@ -83,7 +83,9 @@ Feature: Verify GraphDB availability before UAD completes startup
       And it does not change data, shapes, permissions, or server configuration
       And it does not require repository creation or deletion privileges
 
-    @IT-76R2S2 @LQAS
+
+    @LQAS
+    @IT-76R2S2
     Scenario: Start successfully after GraphDB availability is restored
       Given an earlier UAD startup failed because GraphDB was unavailable
       And the operator has restored the configured GraphDB service
