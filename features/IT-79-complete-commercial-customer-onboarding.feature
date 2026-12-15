@@ -90,7 +90,7 @@ Feature: Complete commercial customer onboarding
       And retrying delivery does not create an additional grant entitlement
       And the recorded delivery outcome does not claim unverified receipt
 
-    @IT-79R2S4
+      @IT-79R2S4
     Scenario: Activate an invitation under the intended verified identity
       Given the intended recipient is authenticated with a verified identity
       And the invitation is valid and unactivated

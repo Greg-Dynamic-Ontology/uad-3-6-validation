@@ -15,8 +15,6 @@ COOKIE_PASSWORD = "test-validation-api-cookie-password"
 SESSION_COOKIE = "sealed-validation-api-session"
 WORKOS_USER_ID = "user_test_validation_api"
 
-client = TestClient(app)
-
 
 class FakeAuthenticatedSession:
     def authenticate(self):
@@ -57,39 +55,28 @@ class FakeWorkOSClient:
         self.user_management = FakeUserManagement()
 
 
-@pytest.fixture(scope="module", autouse=True)
-def linked_workos_identity_for_validation_api_tests():
-    """Give these validation tests an authenticated, linked test identity."""
+@pytest.fixture
+def client(monkeypatch):
+    """Supply test settings before startup and close the client before restoration."""
     import app.main as main
 
-    patch = pytest.MonkeyPatch()
-    previous_links = dict(
-        getattr(app.state, "workos_identity_account_links", {})
-    )
-
-    patch.setenv("WORKOS_CLIENT_ID", CLIENT_ID)
-    patch.setenv("WORKOS_API_KEY", API_KEY)
-    patch.setenv("WORKOS_COOKIE_PASSWORD", COOKIE_PASSWORD)
-    patch.setenv(
-        "WORKOS_REDIRECT_URI",
-        "http://127.0.0.1:8000/auth/callback",
-    )
-    patch.setattr(main, "WorkOSClient", FakeWorkOSClient)
-
-    app.state.workos_identity_account_links = {
-        WORKOS_USER_ID: "uad-test-account-validation-api"
-    }
-    client.cookies.set("wos_session", SESSION_COOKIE)
-
-    try:
-        yield
-    finally:
-        client.cookies.clear()
-        app.state.workos_identity_account_links = previous_links
-        patch.undo()
+    monkeypatch.setenv("WORKOS_CLIENT_ID", CLIENT_ID)
+    monkeypatch.setenv("WORKOS_API_KEY", API_KEY)
+    monkeypatch.setenv("WORKOS_COOKIE_PASSWORD", COOKIE_PASSWORD)
+    monkeypatch.setenv("WORKOS_REDIRECT_URI", "http://127.0.0.1:8000/auth/callback")
+    monkeypatch.setattr(main, "WorkOSClient", FakeWorkOSClient)
+    monkeypatch.setattr(app.state, "workos_identity_account_links", {
+        WORKOS_USER_ID: "uad-test-account-validation-api",
+    })
+    with TestClient(app) as session:
+        session.cookies.set("wos_session", SESSION_COOKIE)
+        try:
+            yield session
+        finally:
+            session.cookies.clear()
 
 
-def test_validate_uad36_applies_both_gse_rule_sets_by_default():
+def test_validate_uad36_applies_both_gse_rule_sets_by_default(client):
     response = client.post(
         "/validate/uad36",
         json={"package_name": "sample.xml", "xml_text": "<APPRAISAL_REPORT/>"},
@@ -103,7 +90,7 @@ def test_validate_uad36_applies_both_gse_rule_sets_by_default():
     assert "findings" in body
 
 
-def test_validate_fannie_scope():
+def test_validate_fannie_scope(client):
     response = client.post(
         "/validate/uad36/fannie",
         json={"package_name": "sample.xml", "xml_text": "<APPRAISAL_REPORT/>"},
@@ -112,7 +99,7 @@ def test_validate_fannie_scope():
     assert response.json()["investor_scope"] == "fannie_mae"
 
 
-def test_validate_freddie_scope():
+def test_validate_freddie_scope(client):
     response = client.post(
         "/validate/uad36/freddie",
         json={"package_name": "sample.xml", "xml_text": "<APPRAISAL_REPORT/>"},
@@ -121,7 +108,7 @@ def test_validate_freddie_scope():
     assert response.json()["investor_scope"] == "freddie_mac"
 
 
-def test_invalid_xml_payload_returns_structured_finding():
+def test_invalid_xml_payload_returns_structured_finding(client):
     response = client.post(
         "/validate/uad36",
         json={"package_name": "bad.xml", "xml_text": "not xml"},
@@ -135,7 +122,7 @@ def test_invalid_xml_payload_returns_structured_finding():
     assert finding["source"]["source_document"] == "GSE trimmed UAD 3.6 schema"
 
 
-def test_get_validation_run_after_validation():
+def test_get_validation_run_after_validation(client):
     validate_response = client.post(
         "/validate/uad36",
         json={"package_name": "bad.xml", "xml_text": "not xml"},
@@ -146,7 +133,7 @@ def test_get_validation_run_after_validation():
     assert response.json()["run_id"] == run_id
 
 
-def test_explain_finding_is_advisory():
+def test_explain_finding_is_advisory(client):
     validate_response = client.post(
         "/validate/uad36",
         json={"package_name": "bad.xml", "xml_text": "not xml"},
@@ -160,7 +147,7 @@ def test_explain_finding_is_advisory():
     assert body["authoritative_result_unchanged"] is True
 
 
-def test_review_revision_history_is_advisory_not_deterministic_failure():
+def test_review_revision_history_is_advisory_not_deterministic_failure(client):
     response = client.post(
         "/review/revision-history",
         json={
@@ -175,7 +162,7 @@ def test_review_revision_history_is_advisory_not_deterministic_failure():
     assert body["comments"]
 
 
-def test_xml_schema_upload_reports_malformed_xml() -> None:
+def test_xml_schema_upload_reports_malformed_xml(client) -> None:
     response = client.post(
         "/validate/uad36/xml-schema",
         files={"file": ("malformed.xml", b"<MESSAGE>", "application/xml")},
@@ -191,7 +178,7 @@ def test_xml_schema_upload_reports_malformed_xml() -> None:
     assert body["findings"]
 
 
-def test_xml_schema_upload_reports_well_formed_non_uad_xml() -> None:
+def test_xml_schema_upload_reports_well_formed_non_uad_xml(client) -> None:
     response = client.post(
         "/validate/uad36/xml-schema",
         files={
@@ -213,7 +200,7 @@ def test_xml_schema_upload_reports_well_formed_non_uad_xml() -> None:
     assert body["findings"]
 
 
-def test_xml_schema_upload_processes_known_vendor_example() -> None:
+def test_xml_schema_upload_processes_known_vendor_example(client) -> None:
     xml_path = PROJECT_ROOT / 'test-files/fannie-mae/Appendix D-1 Condo1_Appraisal/Condo1_Appraisal_v1.4-less-InspectorFileIdentifier-value.xml'
 
     response = client.post(
@@ -237,7 +224,7 @@ def test_xml_schema_upload_processes_known_vendor_example() -> None:
     assert body["findings"] == []
 
 
-def test_validation_page_is_served_by_application() -> None:
+def test_validation_page_is_served_by_application(client) -> None:
     response = client.get("/validation/")
 
     assert response.status_code == 200

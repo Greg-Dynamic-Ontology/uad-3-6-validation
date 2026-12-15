@@ -37,6 +37,9 @@ def customer_validation_client(monkeypatch):
             return cls.fromisoformat(manifest["evaluation_date"])
 
     monkeypatch.setattr(chronology, "date", HistoricalDate)
+    # IS-8 consumes these synthetic secrets when the application starts.
+    monkeypatch.setenv("WORKOS_API_KEY", "sk_test_local_regression")
+    monkeypatch.setenv("WORKOS_COOKIE_PASSWORD", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
     monkeypatch.setenv("WORKOS_CLIENT_ID", "client_it46_failure_setup")
     monkeypatch.setenv("WORKOS_REDIRECT_URI", "http://testserver/auth/callback")
     monkeypatch.setattr(main, "WorkOSClient", lambda **kwargs: object())

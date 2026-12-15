@@ -21,8 +21,8 @@ Policy values are not invented here. The number of introductory credits
 (N; approved as 10 for the beta) and the invitation lifetime are passed in
 as explicit terms by the caller's configuration.
 
-The activation code is returned once, to the issuer, inside the invitation
-message. Only a SHA-256 digest of the code is stored, so a recorded
+IT-79R2S3 records operator delivery attempts and replaces the activation
+code on recovery. Provider acceptance does not establish receipt. Only a SHA-256 digest of the code is stored, so a recorded
 invitation read back later does not expose it (groundwork for IS-5R2).
 Issuing an invitation never creates a user, account, membership or credit.
 """
@@ -105,6 +105,19 @@ def _initialize(db) -> None:
         granted_credits INTEGER NOT NULL CHECK(granted_credits > 0),
         granted_at TEXT NOT NULL
     )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS invitation_delivery_names (
+        invitation_id TEXT PRIMARY KEY REFERENCES customer_invitations(invitation_id),
+        recipient_name TEXT NOT NULL
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS invitation_delivery_attempts (
+        attempt_id INTEGER PRIMARY KEY,
+        invitation_id TEXT NOT NULL REFERENCES customer_invitations(invitation_id),
+        operator_id TEXT NOT NULL,
+        attempted_at TEXT NOT NULL,
+        outcome TEXT NOT NULL CHECK(outcome IN ('sending','failed','uncertain','accepted'))
+    )""")
+    db.execute("""CREATE INDEX IF NOT EXISTS invitation_attempt_order
+                  ON invitation_delivery_attempts(invitation_id, attempt_id)""")
 
 
 def _new_activation_code() -> str:
@@ -117,9 +130,12 @@ def _digest(activation_code: str) -> str:
 
 
 def _message(recipient_email: str, activation_code: str, offered_credits: int,
-             expires_at: datetime) -> str:
+             expires_at: datetime, recipient_name: str | None = None) -> str:
+    # Keep the reviewed name on a single line in the plain-text body.
+    name = " ".join((recipient_name or "").split())
+    greeting = f"Hello {name},\n\n" if name else ""
     return (
-        "You are invited to UAD 3.6 Validation from Dynamic Ontology. "
+        f"{greeting}You are invited to UAD 3.6 Validation from Dynamic Ontology. "
         f"To accept, sign in to UAD with {recipient_email}, the address that "
         "received this invitation, and verify that email address if asked. "
         f"On your first sign-in, enter your activation code {activation_code}. "
@@ -137,8 +153,13 @@ def issue_customer_invitation(
     issued_by: str,
     terms: CustomerInvitationTerms,
     now: datetime,
+    recipient_name: str | None = None,
 ) -> CustomerInvitation:
-    """Record and return a pending invitation for one email address."""
+    """Issue to the approved email, using the reviewed name only for the greeting.
+
+    Callers with a reviewed selection pass its matching display name.
+    Email-only issuance remains available to existing IT-73 callers.
+    """
     email = (recipient_email or "").strip()
     if "@" not in email:
         raise ValueError("A customer invitation needs the recipient's email address.")
@@ -159,7 +180,7 @@ def issue_customer_invitation(
         expires_at=expires_at,
         offered_credits=terms.grant_credits,
         status=_PENDING,
-        message=_message(email, activation_code, terms.grant_credits, expires_at),
+        message=_message(email, activation_code, terms.grant_credits, expires_at, recipient_name),
         activation_code=activation_code,
     )
     with store.connection() as db:
@@ -170,6 +191,11 @@ def issue_customer_invitation(
              expires_at.isoformat(), terms.grant_credits, _PENDING,
              _digest(activation_code)),
         )
+        if recipient_name and recipient_name.strip():
+            db.execute(
+                "INSERT INTO invitation_delivery_names (invitation_id, recipient_name) VALUES (?, ?)",
+                (invitation.invitation_id, " ".join(recipient_name.split())),
+            )
     return invitation
 
 
@@ -228,6 +254,7 @@ class InvitationRecipientSelection:
     selected_at: datetime
     status: str
     recipients: tuple[MembershipListEntry, ...]
+    terms: CustomerInvitationTerms | None = None
 
 
 _DRAFT = "draft"
@@ -249,6 +276,12 @@ def _initialize_selections(db) -> None:
         PRIMARY KEY (selection_id, position),
         UNIQUE (selection_id, email)
     )""")
+    # Existing IT-73 drafts have no terms. Never infer an offer for them.
+    db.execute("""CREATE TABLE IF NOT EXISTS invitation_selection_terms (
+        selection_id TEXT PRIMARY KEY REFERENCES invitation_recipient_selections(selection_id),
+        grant_credits INTEGER NOT NULL CHECK (grant_credits > 0),
+        lifetime_us INTEGER NOT NULL CHECK (lifetime_us > 0)
+    )""")
 
 
 def select_invitation_recipients(
@@ -258,16 +291,23 @@ def select_invitation_recipients(
     selected_emails: tuple[str, ...],
     selected_by: str,
     now: datetime,
+    terms: CustomerInvitationTerms | None = None,
 ) -> InvitationRecipientSelection:
     """Record a reviewable selection without issuing or sending invitations.
 
     Only a list approved for invitation use may be used, and every selected
-    address must be on that list, once.
+    address must be on that list, once. When supplied, retain the approved
+    terms as of selection. The invitation lifetime starts at issuance.
     """
     if not membership_list.approved_for_invitation:
         raise ValueError("This membership list is not approved for invitation use.")
     if not (selected_by or "").strip():
         raise ValueError("A recipient selection must record who made it.")
+    if terms is not None:
+        if type(terms.grant_credits) is not int or terms.grant_credits <= 0:
+            raise ValueError("The introductory grant must be a positive whole number of credits.")
+        if not isinstance(terms.lifetime, timedelta) or terms.lifetime <= timedelta(0):
+            raise ValueError("The invitation lifetime must be positive.")
     by_email = {entry.email: entry for entry in membership_list.entries}
     if len(set(selected_emails)) != len(selected_emails):
         raise ValueError("Each recipient can be selected only once.")
@@ -280,6 +320,7 @@ def select_invitation_recipients(
         selected_by=selected_by,
         selected_at=now,
         status=_DRAFT,
+        terms=terms,
         recipients=tuple(by_email[email] for email in selected_emails),
     )
     with store.connection() as db:
@@ -294,6 +335,13 @@ def select_invitation_recipients(
             [(selection.selection_id, position, entry.email, entry.display_name)
              for position, entry in enumerate(selection.recipients)],
         )
+        if terms is not None:
+            db.execute(
+                "INSERT INTO invitation_selection_terms "
+                "(selection_id, grant_credits, lifetime_us) VALUES (?, ?, ?)",
+                (selection.selection_id, terms.grant_credits,
+                 terms.lifetime // timedelta(microseconds=1)),
+            )
     return selection
 
 
@@ -302,7 +350,10 @@ def review_invitation_selection(store, selection_id: str) -> InvitationRecipient
     with store.connection() as db:
         _initialize_selections(db)
         row = db.execute(
-            "SELECT * FROM invitation_recipient_selections WHERE selection_id = ?",
+            "SELECT s.*, t.grant_credits, t.lifetime_us "
+            "FROM invitation_recipient_selections s "
+            "LEFT JOIN invitation_selection_terms t USING (selection_id) "
+            "WHERE s.selection_id = ?",
             (selection_id,),
         ).fetchone()
         if row is None:
@@ -316,6 +367,10 @@ def review_invitation_selection(store, selection_id: str) -> InvitationRecipient
         selection_id=row["selection_id"],
         list_id=row["list_id"],
         selected_by=row["selected_by"],
+        terms=CustomerInvitationTerms(
+            grant_credits=row["grant_credits"],
+            lifetime=timedelta(microseconds=row["lifetime_us"]),
+        ) if row["grant_credits"] is not None else None,
         selected_at=datetime.fromisoformat(row["selected_at"]),
         status=row["status"],
         recipients=tuple(
@@ -344,35 +399,141 @@ class OutboundMailSender(Protocol):
     def send(self, email: OutboundEmail) -> None: ...
 
 
+@dataclass(frozen=True)
+class InvitationDeliveryAttempt:
+    invitation_id: str
+    operator_id: str
+    attempted_at: datetime
+    outcome: str
+
+
+def invitation_delivery_history(store, invitation_id: str) -> tuple[InvitationDeliveryAttempt, ...]:
+    """Read attempts in commit order. No activation codes or message bodies."""
+    with store.connection() as db:
+        _initialize(db)
+        rows = db.execute(
+            """SELECT invitation_id, operator_id, attempted_at, outcome
+               FROM invitation_delivery_attempts WHERE invitation_id=? ORDER BY attempt_id""",
+            (invitation_id,),
+        )
+        return tuple(InvitationDeliveryAttempt(
+            row["invitation_id"], row["operator_id"],
+            datetime.fromisoformat(row["attempted_at"]), row["outcome"],
+        ) for row in rows)
+
+
+# A crashed sender cannot report its outcome. Allow recovery after this window.
+_DELIVERY_LEASE = timedelta(minutes=5)
+
+
+def _begin_delivery(store, invitation, operator_id, now):
+    """Commit the attempt and verifier together before contacting the provider."""
+    key = invitation.invitation_id
+    with store.connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        _initialize(db)
+        row = db.execute(
+            """SELECT i.*, n.recipient_name FROM customer_invitations i
+               LEFT JOIN invitation_delivery_names n USING (invitation_id)
+               WHERE i.invitation_id=?""", (key,),
+        ).fetchone()
+        if row is None or row["status"] != _PENDING:
+            raise ValueError("Delivery requires a pending invitation.")
+        expiry = datetime.fromisoformat(row["expires_at"])
+        if not datetime.fromisoformat(row["issued_at"]) <= now < expiry:
+            raise ValueError("Invitation is outside its delivery period.")
+        previous = db.execute(
+            """SELECT attempt_id, outcome, attempted_at FROM invitation_delivery_attempts
+               WHERE invitation_id=? ORDER BY attempt_id DESC LIMIT 1""", (key,),
+        ).fetchone()
+        if previous:
+            started = datetime.fromisoformat(previous["attempted_at"])
+            if now < started or previous["outcome"] == "accepted":
+                raise ValueError("This invitation is not eligible for a retry.")
+            if previous["outcome"] == "sending":
+                if now - started < _DELIVERY_LEASE:
+                    raise ValueError("Invitation delivery is already in progress.")
+                db.execute(
+                    "UPDATE invitation_delivery_attempts SET outcome='uncertain' WHERE attempt_id=?",
+                    (previous["attempt_id"],),
+                )
+
+        code = invitation.activation_code
+        if previous or not code:
+            code = _new_activation_code()
+            db.execute(
+                "UPDATE customer_invitations SET activation_code_digest=? WHERE invitation_id=?",
+                (_digest(code), key),
+            )
+        elif not secrets.compare_digest(_digest(code), row["activation_code_digest"]):
+            raise ValueError("Invitation code is no longer current.")
+
+        attempt = db.execute(
+            """INSERT INTO invitation_delivery_attempts
+               (invitation_id, operator_id, attempted_at, outcome) VALUES (?, ?, ?, 'sending')""",
+            (key, operator_id, now.isoformat()),
+        ).lastrowid
+        recipient = row["recipient_email"]
+        body = _message(recipient, code, row["offered_credits"], expiry, row["recipient_name"])
+        return attempt, recipient, body
+
+
 def send_customer_invitation_email(
     invitation: CustomerInvitation,
     *,
     sender: OutboundMailSender,
     onboarding_base_url: str,
+    store=None,
+    operator_id: str | None = None,
+    now: datetime | None = None,
 ) -> OutboundEmail:
-    """Compose the invitation email, hand it to the sender, and return it.
+    """The caller authorizes the operator and supplies the trusted site URL.
 
-    Only a freshly issued invitation carries its activation code and message,
-    so only the result of issue_customer_invitation can be emailed. The
-    onboarding link carries the invitation id, never the activation code.
+    Provide store, operator_id and now for tracked delivery and recovery.
+    IT-73 callers without this context can only send a freshly issued message.
     """
-    if not invitation.activation_code or not invitation.message:
-        raise ValueError("Only a freshly issued invitation can be emailed.")
     base = (onboarding_base_url or "").strip().rstrip("/")
     if not base.startswith(("https://", "http://")):
         raise ValueError("The onboarding base URL must be an http(s) address.")
+    if store is None and operator_id is None and now is None:
+        if not invitation.activation_code or not invitation.message:
+            raise ValueError("Only a freshly issued invitation can be emailed.")
+        recipient, body = invitation.recipient_email, invitation.message
+        attempt = None
+    else:
+        if store is None or not (operator_id or "").strip() or now is None:
+            raise ValueError("Tracked delivery requires a store, operator and timestamp.")
+        attempt, recipient, body = _begin_delivery(store, invitation, operator_id.strip(), now)
+
     link = f"{base}/invitations/onboard?invitation={quote(invitation.invitation_id)}"
     email = OutboundEmail(
-        to=invitation.recipient_email,
+        to=recipient,
         subject="Your invitation to UAD 3.6 Validation",
         body=(
-            f"{invitation.message}\n\n"
+            f"{body}\n\n"
             f"Begin onboarding here: {link}\n\n"
             "Keep your activation code private. You will be asked for it "
             "on your first sign-in.\n"
         ),
     )
-    sender.send(email)
+    # Never hold a SQLite write lock across provider I/O. Unknown failures
+    # may occur after handoff. Keep diagnostic text out of the ledger.
+    outcome = "uncertain"
+    try:
+        sender.send(email)
+    except ConnectionRefusedError:
+        outcome = "failed"
+        raise
+    else:
+        outcome = "accepted"
+    finally:
+        if attempt is not None:
+            with store.connection() as db:
+                db.execute(
+                    """UPDATE invitation_delivery_attempts SET outcome=?
+                       WHERE attempt_id=? AND outcome='sending'""",
+                    (outcome, attempt),
+                )
     return email
 
 
@@ -497,6 +658,46 @@ def complete_customer_signup(
         return _commit_onboarding(db, identity, onboarding_data, now, grant_credits)
 
 
+def register_customer_without_offer(
+    store, *, identity: SignedInIdentity, onboarding_data: InvitationOnboardingData,
+    now: datetime,
+) -> CustomerSignup:
+    """Persist account setup independently of any introductory credit decision."""
+    if identity.email_verified is not True or not identity.identity_id.strip() or not identity.email.strip():
+        raise CustomerInvitationActivationDenied()
+    if not onboarding_data.display_name.strip() or not onboarding_data.phone_number.strip():
+        raise ValueError("Name and phone number are required.")
+    with store.connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        _initialize(db)
+        db.execute("""CREATE TABLE IF NOT EXISTS customer_signup_accounts (
+            user_account_id TEXT PRIMARY KEY REFERENCES entry_users(user_account_id),
+            customer_account_id TEXT NOT NULL UNIQUE REFERENCES entry_accounts(customer_account_id),
+            account_type TEXT NOT NULL,
+            account_information TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )""")
+        existing = db.execute(
+            """SELECT s.user_account_id, s.customer_account_id
+               FROM customer_signup_accounts s
+               JOIN entry_users u USING(user_account_id)
+               JOIN entry_accounts a USING(customer_account_id)
+               JOIN entry_memberships m USING(customer_account_id, user_account_id)
+               WHERE u.workos_user_id=? AND a.active=1 AND m.active=1 AND m.role='owner'""",
+            (identity.identity_id,),
+        ).fetchone()
+        if existing:
+            return CustomerSignup(existing["user_account_id"], existing["customer_account_id"],
+                                  0, "already_registered")
+        pending = db.execute(
+            "SELECT expires_at FROM customer_invitations WHERE recipient_email=? COLLATE NOCASE AND status=?",
+            (identity.email.strip(), _PENDING),
+        )
+        if any(now < datetime.fromisoformat(row["expires_at"]) for row in pending):
+            raise CustomerInvitationActivationDenied(reason_code="invitation_required")
+        return _commit_onboarding(db, identity, onboarding_data, now, None)
+
+
 def _commit_onboarding(db, identity, data, now, quantity, invitation_id=None):
     """Both callers hold the write lock from eligibility check through commit."""
     if data is None or not data.display_name.strip() or not data.phone_number.strip():
@@ -539,6 +740,20 @@ def _commit_onboarding(db, identity, data, now, quantity, invitation_id=None):
         """INSERT INTO entry_memberships(customer_account_id, user_account_id, role, active)
            VALUES (?, ?, 'owner', 1)""", (account_id, user_id),
     )
+    if quantity is None and invitation_id is None:
+        db.execute(
+            """INSERT INTO customer_signup_accounts
+               (user_account_id, customer_account_id, account_type, account_information, created_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (user_id, account_id, data.account_type, json.dumps(information, sort_keys=True), timestamp),
+        )
+        db.execute(
+            """INSERT INTO entry_audit(event_type, customer_account_id, actor_id, effective_at)
+               VALUES ('customer_signup_completed', ?, ?, ?)""",
+            (account_id, user_id, timestamp),
+        )
+        return CustomerSignup(user_id, account_id, 0)
+
     source = f"invitation:{invitation_id}" if invitation_id is not None else f"signup:{user_id}"
     # The legacy lot schema requires a source reference. No payment is captured.
     db.execute(
@@ -588,6 +803,7 @@ def activate_customer_invitation(
     identity: SignedInIdentity,
     now: datetime,
     onboarding_data: InvitationOnboardingData | None = None,
+    expected_invitation_id: str | None = None,
 ) -> CustomerInvitationActivation:
     """Serialize attempts and commit failed guesses before returning a denial."""
     if not identity.email_verified or not identity.identity_id.strip():
@@ -620,7 +836,11 @@ def activate_customer_invitation(
                    WHERE activation_code_digest=?""",
                 (_digest(activation_code or ""),),
             ).fetchone()
-            if row is not None and row["recipient_email"] == identity.email:
+            # Bind browser activation to the invitation the customer opened.
+            # Mismatches follow the same attempt limits as incorrect codes.
+            if (row is not None and row["recipient_email"] == identity.email
+                    and (expected_invitation_id is None
+                         or row["invitation_id"] == expected_invitation_id)):
                 if row["status"] == "activated":
                     # Reconstruct the original outcome, even if credits have since been spent.
                     prior = db.execute(

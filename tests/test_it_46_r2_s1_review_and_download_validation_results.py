@@ -48,6 +48,9 @@ def result_review_server(monkeypatch, page):
             return cls.fromisoformat(manifest["evaluation_date"])
 
     monkeypatch.setattr(chronology, "date", HistoricalDate)
+    # IS-8 consumes these synthetic secrets when the application starts.
+    monkeypatch.setenv("WORKOS_API_KEY", "sk_test_local_regression")
+    monkeypatch.setenv("WORKOS_COOKIE_PASSWORD", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
     monkeypatch.setenv("WORKOS_CLIENT_ID", "client_it46_result_review_setup")
     monkeypatch.setenv("WORKOS_REDIRECT_URI", "http://testserver/auth/callback")
     monkeypatch.setattr(main, "WorkOSClient", lambda **kwargs: object())

@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sign up | UAD 3.6 Validation</title>
+    <link rel="icon" href="/assets/icons/favicon.ico">
+    <link rel="stylesheet" href="/assets/css/site.css">
+    <style>
+        .signup { max-width: 42rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.6; }
+        .signup article { margin-top: 1rem; background: white; border: 1px solid #d7dee5;
+            padding: clamp(1.25rem, 5vw, 2.5rem); border-radius: 12px; }
+        .signup h1 { font-size: clamp(1.6rem, 4vw, 2rem); line-height: 1.2; margin-top: 0; }
+        .signup ol { padding-left: 1.4rem; }
+        .signup li { margin-bottom: 1rem; padding-left: .35rem; }
+        .signup li::marker { color: #365f91; font-weight: bold; }
+        .signup .continue { display: inline-block; background: #365f91; color: white;
+            padding: .75rem 1.25rem; border-radius: 6px; font-weight: bold; text-decoration: none; }
+        .signup .continue:hover { background: #25486f; }
+        .signup a:focus-visible { outline: 3px solid #15466f; outline-offset: 4px; }
+    </style>
+</head>
+<body>
+<main class="signup">
+    <a href="/">&larr; Back to UAD 3.6 Validation</a>
+    <article>
+        <h1>Set up your UAD customer account</h1>
+        <ol>
+            <li><strong>Choose how to sign in.</strong> On the WorkOS page, choose
+                Sign up to create a new sign-in identity. If you already have one,
+                sign in with your existing credentials.</li>
+            <li><strong>Verify your identity.</strong> Follow any verification
+                prompts from WorkOS. You’ll return to UAD after signing in.</li>
+            <li><strong>Complete account setup.</strong> Use your verified identity
+                to create your customer account in UAD.</li>
+        </ol>
+        <p>Viewing this page does not create an account or issue validation credits.</p>
+        <a class="continue" href="/login">Continue to WorkOS</a>
+    </article>
+</main>
+<script>
+    // Intent only. The server verifies the identity and eligibility independently.
+    document.querySelector('a.continue').addEventListener("click", () => {
+        sessionStorage.setItem("uad.signup.started", String(Date.now()));
+    });
+</script>
+</body>
+</html>

@@ -101,6 +101,7 @@
         open>
     <h2 id="demo-mode-disclosure-title">Continue in Demo Mode?</h2>
     <p>Before continuing, please understand these Demo-mode limitations:</p>
+    <p>New to UAD? <a href="/signup.html">Sign up</a></p>
     <p>Have a customer account? <a href="/login">Sign in</a></p>
     <ul>
         <li>Demo mode does not provide customer-owned validation cycles.</li>
@@ -125,6 +126,39 @@
 
 <main class="service-shell">
     <p id="account-entry-notice" role="alert" hidden></p>
+    <section id="signup-entry" hidden aria-labelledby="signup-title">
+        <h2 id="signup-title" tabindex="-1">Finish setting up your account</h2>
+        <p>You’re signed in. Add your contact details to create your individual UAD account.</p>
+        <form id="signup-details" method="post" action="/account/setup"
+              style="display:grid;gap:1rem;max-width:32rem">
+            <input type="hidden" name="account_type" value="solo">
+            <label id="invitation-code-label" hidden>Activation code<br>
+                <input type="password" name="activation_code" disabled autocomplete="one-time-code"
+                       maxlength="128" spellcheck="false">
+            </label>
+            <label>Your name<br>
+                <input name="display_name" autocomplete="name" required>
+            </label>
+            <label>Phone number including country code<br>
+                <input name="phone_number" type="tel" autocomplete="tel" required
+                       placeholder="12025550123">
+            </label>
+            <label>Account name<br>
+                <input name="account_display_name" required>
+            </label>
+            <label>Primary contact name<br>
+                <input name="primary_contact_name" required>
+            </label>
+            <label>Primary contact email<br>
+                <input name="primary_contact_email" type="email" required>
+            </label>
+            <p id="signup-error" role="alert" hidden></p>
+            <div class="service-actions">
+                <button type="submit" class="service-button service-button--primary">Create account</button>
+                <a id="cancel-signup" href="/">Cancel</a>
+            </div>
+        </form>
+    </section>
     <section id="authenticated-account-entry" hidden>
         <h2>Your customer accounts</h2>
         <p id="authenticated-user"></p>
@@ -144,6 +178,7 @@
                    href="/validation/">Run Validation</a>
                 <a class="service-button service-button--secondary"
                    href="/docs">Documentation</a>
+                <a class="service-button service-button--secondary" href="/signup.html">Sign up</a>
             </div>
         </div>
 

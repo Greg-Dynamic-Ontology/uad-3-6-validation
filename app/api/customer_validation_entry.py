@@ -4,7 +4,8 @@ from datetime import datetime, timedelta, timezone
 import json
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from app.services import customer_invitations as invitations
 from html import escape
 import os
 from urllib.parse import urlencode
@@ -38,6 +39,7 @@ def invitation_onboarding_page():
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Your invitation | UAD 3.6 Validation</title>
+<script defer src="/assets/js/invitation-entry.js"></script>
 <style>
 body { margin: 0; background: #f3f7f6; color: #173738; font: 1.05rem/1.6 system-ui, sans-serif; }
 main { max-width: 34rem; margin: 8vh auto; background: white; padding: clamp(1.5rem, 5vw, 3rem);
@@ -66,7 +68,7 @@ Opening this page does not redeem the invitation, create a customer account or i
             "X-Robots-Tag": "noindex, nofollow",
             "Content-Security-Policy": (
                 "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; "
-                "frame-ancestors 'none'; form-action 'none'"
+                "script-src 'self'; frame-ancestors 'none'; form-action 'none'"
             ),
         },
     )
@@ -130,6 +132,63 @@ def _verified_identity(request: Request):
     return main._authenticated_workos_user(request, workos)
 
 
+class InvitationActivationForm(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
+
+    invitation_id: str = Field(min_length=1, max_length=64)
+    activation_code: SecretStr = Field(min_length=1, max_length=128)
+    display_name: str = Field(min_length=1, max_length=200)
+    phone_number: str = Field(pattern=r"^[0-9]{1,15}$")
+    account_display_name: str = Field(min_length=1, max_length=200)
+    primary_contact_name: str = Field(min_length=1, max_length=200)
+    primary_contact_email: str = Field(min_length=1, max_length=320)
+
+
+@router.post("/invitations/activate")
+def activate_invitation(request: Request, payload: dict):
+    """Accept only explicit same-origin submission under the verified session."""
+    if (request.headers.get("origin") != str(request.base_url).rstrip("/")
+            or request.headers.get("sec-fetch-site", "same-origin") != "same-origin"):
+        raise HTTPException(403, "Use the UAD invitation page.")
+    user = _verified_identity(request)
+    if not user:
+        raise HTTPException(401, "Sign in again using your invitation link.")
+    email = user.get("email")
+    if user.get("email_verified") is not True or not isinstance(email, str) or not email.strip():
+        raise HTTPException(403, "Verify your sign-in email before activating the invitation.")
+    try:
+        form = InvitationActivationForm.model_validate(payload)
+        data = invitations.InvitationOnboardingData(
+            display_name=form.display_name, phone_number=form.phone_number,
+            account_type="solo",
+            account_information={
+                "display_name": form.account_display_name,
+                "primary_contact_name": form.primary_contact_name,
+                "primary_contact_email": form.primary_contact_email,
+            },
+        )
+        result = invitations.activate_customer_invitation(
+            CustomerValidationStore(),
+            activation_code=form.activation_code.get_secret_value().strip(),
+            expected_invitation_id=form.invitation_id,
+            identity=invitations.SignedInIdentity(str(user["id"]), email.strip(), True),
+            now=datetime.now(timezone.utc), onboarding_data=data,
+        )
+    except invitations.CustomerInvitationActivationDenied as exc:
+        if exc.retry_after_seconds is not None:
+            raise HTTPException(429, "Too many attempts. Please try again later.",
+                                headers={"Retry-After": str(exc.retry_after_seconds)}) from None
+        raise HTTPException(403, "Check your invitation, code and sign-in email.") from None
+    except ValueError:
+        # Never echo submitted values or validation diagnostics containing the code.
+        raise HTTPException(422, "Check your invitation and contact details.") from None
+    return JSONResponse(
+        {"user_account_id": result.user_account_id,
+         "customer_account_id": result.customer_account_id, "landing_url": "/"},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 def _account_context(request: Request, *, landing_only: bool = False) -> dict:
     identity = _verified_identity(request)
     if identity is None:
@@ -137,7 +196,19 @@ def _account_context(request: Request, *, landing_only: bool = False) -> dict:
     store = CustomerValidationStore()
     user = store.user_for_identity(str(identity["id"]))
     if user is None:
-        raise HTTPException(403, "The authenticated identity has no registered customer user link.")
+        headers = {"Cache-Control": "no-store"}
+        if (landing_only and identity.get("email_verified") is True
+                and isinstance(identity.get("email"), str) and identity["email"].strip()):
+            headers["X-UAD-Account-Setup"] = "required"
+        raise HTTPException(
+            403, "The authenticated identity has no registered customer user link.",
+            headers=headers,
+        )
+    return linked_account_context(store, user, landing_only=landing_only)
+
+
+def linked_account_context(store: CustomerValidationStore, user: dict, *, landing_only: bool = False) -> dict:
+    """Evaluate current permissions for an already resolved customer identity."""
     if not user["phone_verified"]:
         if not landing_only:
             raise HTTPException(403, "A verified phone number is required for account validation.")

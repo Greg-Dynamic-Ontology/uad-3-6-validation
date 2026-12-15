@@ -6,6 +6,7 @@ on a production store. A deliberate development-data acknowledgement is required
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -19,6 +20,14 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.quantity <= 10:
         parser.error("--quantity must be between 1 and 10")
+    # IS-7R2S2: match UAD's local default and normalize before any store access.
+    deployment = os.getenv("UAD_DEPLOYMENT_ENVIRONMENT", "local").strip().lower()
+    if deployment not in {"local", "development", "test"}:
+        parser.error(
+            "Development credit provisioning is prohibited in production, "
+            "staging and unrecognized environments."
+        )
+
     root = Path(__file__).resolve().parents[2]
     sys.path.insert(0, str(root))
     from app.services.account_cycle_validation import CycleStore

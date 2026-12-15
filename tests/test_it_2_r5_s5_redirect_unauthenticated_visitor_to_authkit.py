@@ -13,6 +13,9 @@ def test_it_2_r5_s5_redirects_unauthenticated_visitor_to_hosted_authkit(
     monkeypatch,
 ) -> None:
     """Redirect an unauthenticated protected request to hosted AuthKit."""
+    # IS-8 consumes these synthetic secrets when the application starts.
+    monkeypatch.setenv("WORKOS_API_KEY", "sk_test_local_regression")
+    monkeypatch.setenv("WORKOS_COOKIE_PASSWORD", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
     monkeypatch.setenv("WORKOS_CLIENT_ID", CLIENT_ID)
     monkeypatch.setenv("WORKOS_REDIRECT_URI", CALLBACK_URL)
 

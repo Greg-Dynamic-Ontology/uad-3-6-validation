@@ -61,6 +61,9 @@ def integrated_customer_client(monkeypatch):
             return cls.fromisoformat(MANIFEST["evaluation_date"])
 
     monkeypatch.setattr(chronology, "date", HistoricalDate)
+    # IS-8 consumes these synthetic secrets when the application starts.
+    monkeypatch.setenv("WORKOS_API_KEY", "sk_test_local_regression")
+    monkeypatch.setenv("WORKOS_COOKIE_PASSWORD", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
     monkeypatch.setenv(
         "WORKOS_CLIENT_ID", "client_it46_integration_setup"
     )

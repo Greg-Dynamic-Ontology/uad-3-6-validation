@@ -1,4 +1,7 @@
 import json
+from datetime import datetime, timezone
+from app.adapters.customer_validation_store import CustomerValidationStore
+from app.services import customer_invitations as onboarding
 import logging
 import math
 import os
@@ -391,6 +394,26 @@ async def protect_validation_with_workos_session(
             if account_links.get(workos_user_id):
                 return await call_next(request)
 
+            # IT-79R3S3: commercial onboarding persists links across processes.
+            # Resolve current permissions without caching a membership or grant.
+            store = CustomerValidationStore()
+            customer = store.user_for_identity(str(workos_user_id))
+            if customer is not None:
+                context = customer_validation_entry.linked_account_context(
+                    store, customer, landing_only=True,
+                )
+                if context.get("phone_verification_required"):
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "A verified phone number is required for account validation."},
+                    )
+                if not any(account["can_validate"] for account in context["accounts"]):
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "An active validation membership is required."},
+                    )
+                return await call_next(request)
+
             return RedirectResponse(
                 url=ACCOUNT_SETUP_PATH,
                 status_code=303,
@@ -444,6 +467,59 @@ def complete_account_setup(
         )
 
     workos_user_id = str(user["id"])
+    forbidden_user_data = {
+        "password",
+        "password_hash",
+        "credential",
+        "credentials",
+    }
+    supplied_keys = {
+        key.casefold()
+        for key in account_request.user_data
+    }
+    if supplied_keys.intersection(forbidden_user_data):
+        raise HTTPException(
+            status_code=422,
+            detail="UAD account data must not contain credentials.",
+        )
+
+    # Explicit customer signup is separate from legacy user/company linking.
+    fields = account_request.user_data
+    if "account_type" in fields or "account_display_name" in fields:
+        if account_request.company_id is not None:
+            raise HTTPException(422, "Joining an existing company requires separate authorization.")
+        email = user.get("email")
+        if user.get("email_verified") is not True or not isinstance(email, str) or not email.strip():
+            raise HTTPException(403, "Verify your sign-in email before completing signup.")
+        personal = {"display_name", "phone_number", "account_type", "account_display_name"}
+        information = {key: value for key, value in fields.items() if key not in personal}
+        information["display_name"] = fields.get("account_display_name", "")
+        data = onboarding.InvitationOnboardingData(
+            display_name=fields.get("display_name", ""),
+            phone_number=fields.get("phone_number", ""),
+            account_type=fields.get("account_type", ""),
+            account_information=information,
+        )
+        try:
+            signup = onboarding.register_customer_without_offer(
+                CustomerValidationStore(),
+                identity=onboarding.SignedInIdentity(workos_user_id, email.strip(), True),
+                onboarding_data=data, now=datetime.now(timezone.utc),
+            )
+        except onboarding.CustomerInvitationActivationDenied as exc:
+            if exc.reason_code == "invitation_required":
+                raise HTTPException(409, "Use your pending invitation to complete signup.") from None
+            raise HTTPException(409, "Customer signup is unavailable for this identity.") from None
+        except ValueError:
+            raise HTTPException(422, "Check your name, phone and account information.") from None
+        return JSONResponse(
+            status_code=200 if signup.reason_code == "already_registered" else 201,
+            content={"user_account_id": signup.user_account_id,
+                     "customer_account_id": signup.customer_account_id,
+                     "granted_credits": signup.granted_credits,
+                     "landing_url": "/"},
+        )
+
     account_links = request.app.state.workos_identity_account_links
     existing_account_id = account_links.get(workos_user_id)
 
@@ -463,22 +539,6 @@ def complete_account_setup(
         return JSONResponse(
             status_code=200,
             content=_user_account_response(existing_account),
-        )
-
-    forbidden_user_data = {
-        "password",
-        "password_hash",
-        "credential",
-        "credentials",
-    }
-    supplied_keys = {
-        key.casefold()
-        for key in account_request.user_data
-    }
-    if supplied_keys.intersection(forbidden_user_data):
-        raise HTTPException(
-            status_code=422,
-            detail="UAD account data must not contain credentials.",
         )
 
     company_id = account_request.company_id
