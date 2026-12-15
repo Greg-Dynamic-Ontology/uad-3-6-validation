@@ -433,6 +433,41 @@ async def protect_validation_with_workos_session(
     return await call_next(request)
 
 
+class AppraiserVerificationRetry(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    customer_account_id: str
+
+
+@app.post("/account/appraiser-verification/retry")
+def retry_appraiser_verification(request: Request, payload: AppraiserVerificationRetry):
+    user = customer_validation_entry._verified_identity(request)
+    if not user:
+        raise HTTPException(401, "Sign in to retry verification.")
+    if user.get("email_verified") is not True:
+        raise HTTPException(403, "Verify your sign-in email first.")
+    if (request.headers.getlist("origin") != [str(request.base_url).rstrip("/")]
+            or request.headers.get("sec-fetch-site", "same-origin") != "same-origin"):
+        raise HTTPException(403, "Verification requires a same-origin request.")
+    try:
+        granted = onboarding.retry_appraiser_verification(
+            CustomerValidationStore(), identity_id=str(user["id"]),
+            account_id=payload.customer_account_id,
+            offer=getattr(request.app.state, "introductory_offer", None),
+            registry=getattr(request.app.state, "asc_registry", None),
+            now=datetime.now(timezone.utc),
+        )
+    except onboarding.CustomerInvitationActivationDenied:
+        raise HTTPException(403, "Verification retry is unavailable for this account.") from None
+    except onboarding.InvalidIntroductoryOffer:
+        raise HTTPException(503, "Introductory offer terms are unavailable.") from None
+    except onboarding.RegistryUnavailable:
+        raise HTTPException(503, "Verification remains pending. Try again later.") from None
+    except onboarding.InvalidLicense:
+        raise HTTPException(422, "Check your name, license number and issuing state.") from None
+    return {"customer_account_id": payload.customer_account_id,
+            "verification_status": "verified", "granted_credits": granted}
+
+
 @app.post(
     ACCOUNT_SETUP_PATH,
     status_code=201,
@@ -492,7 +527,16 @@ def complete_account_setup(
         if user.get("email_verified") is not True or not isinstance(email, str) or not email.strip():
             raise HTTPException(403, "Verify your sign-in email before completing signup.")
         personal = {"display_name", "phone_number", "account_type", "account_display_name"}
-        information = {key: value for key, value in fields.items() if key not in personal}
+        license_fields = {"license_number", "issuing_state"}
+        license_options = {}
+        if license_fields.intersection(fields):
+            license_options = {
+                "offer": getattr(request.app.state, "introductory_offer", None),
+                "license_pair": (fields.get("license_number"), fields.get("issuing_state")),
+                "registry": getattr(request.app.state, "asc_registry", None),
+            }
+        information = {key: value for key, value in fields.items()
+                       if key not in personal and key not in license_fields}
         information["display_name"] = fields.get("account_display_name", "")
         data = onboarding.InvitationOnboardingData(
             display_name=fields.get("display_name", ""),
@@ -504,8 +548,14 @@ def complete_account_setup(
             signup = onboarding.register_customer_without_offer(
                 CustomerValidationStore(),
                 identity=onboarding.SignedInIdentity(workos_user_id, email.strip(), True),
-                onboarding_data=data, now=datetime.now(timezone.utc),
+                onboarding_data=data, now=datetime.now(timezone.utc), **license_options,
             )
+        except onboarding.InvalidIntroductoryOffer:
+            raise HTTPException(503, "Introductory offer terms are unavailable.") from None
+        except onboarding.RegistryUnavailable:
+            raise HTTPException(503, "License verification is temporarily unavailable.") from None
+        except onboarding.InvalidLicense:
+            raise HTTPException(422, "Check your name, license number and issuing state.") from None
         except onboarding.CustomerInvitationActivationDenied as exc:
             if exc.reason_code == "invitation_required":
                 raise HTTPException(409, "Use your pending invitation to complete signup.") from None
@@ -517,6 +567,8 @@ def complete_account_setup(
             content={"user_account_id": signup.user_account_id,
                      "customer_account_id": signup.customer_account_id,
                      "granted_credits": signup.granted_credits,
+                     **({"verification_status": signup.verification_status}
+                        if signup.verification_status else {}),
                      "landing_url": "/"},
         )
 

@@ -496,8 +496,9 @@ class Repository:
 
 
 class CreditRepository:
-    def __init__(self, db):
+    def __init__(self, db, *, roster_membership_id=None):
         self.db = db
+        self.roster_membership_id = roster_membership_id
 
     def save(self, lot):
         self.db.execute(
@@ -506,6 +507,8 @@ class CreditRepository:
         )
 
     def record(self, **event):
+        if self.roster_membership_id is not None:
+            event["roster_membership_id"] = self.roster_membership_id
         self.db.execute(
             "INSERT INTO cv_credit_history(document) VALUES(?)",
             (encoded({**event, "effective_at": now().isoformat()}),),
@@ -592,7 +595,7 @@ class UndeliveredValidation(RuntimeError):
 
 def submit_new_cycle(
     *, account_id, actor_id, package_name, content, request_key, entitlement_id=None,
-    clarifies_request_key=None,
+    clarifies_request_key=None, roster_membership_id=None,
 ):
     """Commit acceptance, execute validation, and retain its actual outcome."""
     store = CycleStore()
@@ -606,11 +609,18 @@ def submit_new_cycle(
         if not entitlement_id or not clarifies_request_key.strip():
             raise ValueError("Address clarification requires an entitlement and a rejected request.")
         request_digest = sha256(encoded([request_digest, clarifies_request_key]).encode()).hexdigest()
+    if roster_membership_id is not None:
+        request_digest = sha256(encoded(["roster", roster_membership_id, request_digest]).encode()).hexdigest()
     cycle_id = str(uuid4())
     correction = None
 
     with store.store.connection() as db:
         db.execute("BEGIN IMMEDIATE")
+        # Serialize acceptance with termination, including a change after the HTTP check.
+        if roster_membership_id is not None and not store.store.active_membership_for_validation(
+            db, roster_membership_id, account_id
+        ):
+            raise ValueError("An active roster membership is required.")
         existing = db.execute(
             "SELECT request_digest,cycle_id FROM cv_requests "
             "WHERE account_id=? AND request_key=?",
@@ -662,12 +672,32 @@ def submit_new_cycle(
             if correction:
                 cycle_id = correction.validation_cycle_id
         else:
+            # IT-85R5S1: the cycle and IT-87 allowance stay with the appraiser.
+            # Resolve the payer under the same write lock as the membership check.
+            payer_id = account_id
+            if roster_membership_id is not None:
+                membership = db.execute(
+                    """SELECT client_account_id FROM roster_memberships
+                       WHERE roster_membership_id=? AND appraiser_account_id=?
+                         AND status='active' AND effective_to IS NULL""",
+                    (roster_membership_id, account_id),
+                ).fetchone()
+                if membership is None:
+                    raise ValueError("An active roster membership is required.")
+                payer_id = membership["client_account_id"]
             lot_row = db.execute(
                 "SELECT lot_id,account_id,payment_id,remaining FROM cv_credit_lots "
                 "WHERE account_id=? AND remaining>0 ORDER BY rowid LIMIT 1",
-                (account_id,),
+                (payer_id,),
             ).fetchone()
             if not lot_row:
+                if roster_membership_id is not None:
+                    raise PermissionError(
+                        "The ordering client must add validation credits. "
+                        "Validation did not start. Your report was not saved for resumption. "
+                        "Ask the client to purchase credits, then submit the report again "
+                        "once the credits are available."
+                    )
                 raise PermissionError(
                     "An available account validation credit is required "
                     "to start a new cycle."
@@ -717,7 +747,7 @@ def submit_new_cycle(
         )
         if entitlement_id is None:
             credit_lot = ValidationCreditLot(*lot_row)
-            credits = CreditRepository(db)
+            credits = CreditRepository(db, roster_membership_id=roster_membership_id)
             # The account-scoped retry check above runs under the same write lock.
             # Commit the original grant, debit and request identity together.
             db.execute(
@@ -817,6 +847,9 @@ def submit_new_cycle(
                 "validation_cycle_id": cycle_id,
                 "validation_attempt_id": attempt.validation_attempt_id,
                 "validation_run_id": run.run_id,
+                # Preserve the exact relationship for this result, even after the roster changes.
+                **({"roster_membership_id": roster_membership_id}
+                   if roster_membership_id is not None else {}),
                 "validation_run": run.model_dump(mode="json", by_alias=True),
                 "findings": [
                     finding.model_dump(mode="json")
@@ -873,10 +906,11 @@ def submit_new_cycle(
                        WHERE initial_cycle_id=? AND account_id=? AND reversed_at IS NULL""",
                     (now().isoformat(), cycle_id, account_id),
                 )
-                CreditRepository(db).record(
+                CreditRepository(db, roster_membership_id=roster_membership_id).record(
                     event_type="validation_credit_restored",
                     validation_cycle_id=cycle_id,
-                    customer_account_id=account_id,
+                    customer_account_id=credit_lot.customer_account_id,
+                    validation_credit_lot_id=credit_lot.validation_credit_lot_id,
                     actor_id=actor_id,
                     quantity=1,
                 )

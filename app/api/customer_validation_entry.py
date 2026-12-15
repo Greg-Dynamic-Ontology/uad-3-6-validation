@@ -132,6 +132,128 @@ def _verified_identity(request: Request):
     return main._authenticated_workos_user(request, workos)
 
 
+class RosterAddition(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    client_account_id: str = Field(min_length=1)
+    license_number: str = Field(min_length=1)
+    issuing_state: str = Field(pattern="^[A-Za-z]{2}$")
+
+
+@router.get("/account/reports")
+def get_client_reports(request: Request, client_account_id: str):
+    """List client-scoped validation metadata without exposing appraiser-owned files."""
+    headers = {"Cache-Control": "private, no-store"}
+    identity = _verified_identity(request)
+    if not identity:
+        raise HTTPException(401, "Sign in to list reports.", headers=headers)
+    if identity.get("email_verified") is not True:
+        raise HTTPException(403, "Verify your sign-in email first.", headers=headers)
+    if not client_account_id.strip() or len(request.query_params.getlist("client_account_id")) != 1:
+        raise HTTPException(400, "Specify one client account.", headers=headers)
+
+    def may_list(user_id, role):
+        try:
+            role = CustomerAccountRole(role)
+        except ValueError:
+            return False
+        membership = CustomerAccountMembership(
+            human_user_id=user_id, role=role, active=True, customer_account_id=client_account_id,
+        )
+        return any(
+            authorize_customer_activity(membership, client_account_id, activity).result
+            is AuthorizationResult.ALLOWED
+            for activity in (
+                CustomerAccountActivity.VIEW_REPORTS_FINDINGS_AND_CYCLE_HISTORIES,
+                CustomerAccountActivity.SUBMIT_REPORTS_AND_MANAGE_VALIDATION_CYCLES,
+            )
+        )
+
+    try:
+        reports = CustomerValidationStore().client_reports(
+            identity_id=str(identity["id"]), client_account_id=client_account_id, may_list=may_list,
+        )
+    except PermissionError:
+        raise HTTPException(403, "You cannot list reports for this account.", headers=headers) from None
+    return JSONResponse(content={"reports": reports}, headers=headers)
+
+
+@router.get("/account/roster")
+def get_client_roster(request: Request, client_account_id: str):
+    """Return only the active roster of the requested company."""
+    headers = {"Cache-Control": "private, no-store"}
+    identity = _verified_identity(request)
+    if not identity:
+        raise HTTPException(401, "Sign in to view the roster.", headers=headers)
+    if identity.get("email_verified") is not True:
+        raise HTTPException(403, "Verify your sign-in email first.", headers=headers)
+    if not client_account_id.strip() or len(request.query_params.getlist("client_account_id")) != 1:
+        raise HTTPException(400, "Specify one client account.", headers=headers)
+    try:
+        rows = CustomerValidationStore().active_roster_for_owner(
+            identity_id=str(identity["id"]), client_account_id=client_account_id,
+        )
+    except PermissionError:
+        raise HTTPException(403, "You cannot view this roster.", headers=headers) from None
+    return JSONResponse(content={"memberships": rows}, headers=headers)
+
+
+def _roster_change_identity(request: Request) -> str:
+    identity = _verified_identity(request)
+    if not identity:
+        raise HTTPException(401, "Sign in to manage the roster.")
+    if identity.get("email_verified") is not True:
+        raise HTTPException(403, "Verify your sign-in email first.")
+    if (request.headers.getlist("origin") != [str(request.base_url).rstrip("/")]
+            or request.headers.getlist("sec-fetch-site") not in ([], ["same-origin"])):
+        raise HTTPException(403, "Roster changes require a same-origin request.")
+    return str(identity["id"])
+
+
+class RosterEnd(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    client_account_id: str = Field(min_length=1)
+
+
+@router.post("/account/roster/{membership_id}/end")
+def end_roster_membership(request: Request, membership_id: str, payload: RosterEnd):
+    actor = _roster_change_identity(request)
+    try:
+        CustomerValidationStore().end_roster_membership(
+            identity_id=actor, client_account_id=payload.client_account_id,
+            membership_id=membership_id,
+        )
+    except PermissionError:
+        raise HTTPException(403, "You cannot manage this roster.") from None
+    except LookupError:
+        raise HTTPException(404, "Roster membership unavailable.") from None
+    except ValueError:
+        raise HTTPException(409, "Cannot end the membership before it starts.") from None
+    return JSONResponse(
+        content={"roster_membership_id": membership_id, "status": "ended"},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.post("/account/roster", status_code=201)
+def add_verified_appraiser(request: Request, payload: RosterAddition):
+    actor = _roster_change_identity(request)
+    try:
+        membership_id, created = CustomerValidationStore().add_roster_member(
+            identity_id=actor, client_account_id=payload.client_account_id,
+            license_number=payload.license_number, issuing_state=payload.issuing_state.upper(),
+        )
+    except PermissionError:
+        raise HTTPException(403, "You cannot manage this roster.") from None
+    except LookupError:
+        raise HTTPException(404, "No eligible verified appraiser was found.") from None
+    return JSONResponse(
+        status_code=201 if created else 200,
+        content={"roster_membership_id": membership_id},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 class InvitationActivationForm(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
 

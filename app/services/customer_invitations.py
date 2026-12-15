@@ -105,6 +105,14 @@ def _initialize(db) -> None:
         granted_credits INTEGER NOT NULL CHECK(granted_credits > 0),
         granted_at TEXT NOT NULL
     )""")
+    # This historical key survives retirement of the current verification link.
+    db.execute("""CREATE TABLE IF NOT EXISTS appraiser_license_grants (
+        issuing_state TEXT NOT NULL,
+        license_number TEXT NOT NULL,
+        lot_id TEXT NOT NULL UNIQUE REFERENCES customer_signup_grants(lot_id),
+        offer_version TEXT NOT NULL,
+        PRIMARY KEY (issuing_state, license_number)
+    )""")
     db.execute("""CREATE TABLE IF NOT EXISTS invitation_delivery_names (
         invitation_id TEXT PRIMARY KEY REFERENCES customer_invitations(invitation_id),
         recipient_name TEXT NOT NULL
@@ -604,6 +612,7 @@ class CustomerSignup:
     customer_account_id: str
     granted_credits: int
     reason_code: str | None = None
+    verification_status: str | None = None
 
 
 _ALREADY_USED = "introductory_offer_already_used"
@@ -658,15 +667,69 @@ def complete_customer_signup(
         return _commit_onboarding(db, identity, onboarding_data, now, grant_credits)
 
 
+class RegistryUnavailable(Exception):
+    """The registry could not supply verification evidence."""
+
+
+class InvalidLicense(ValueError):
+    """The submitted license could not be matched to the applicant."""
+
+
+class AppraiserRegistry(Protocol):
+    def lookup(self, license_number: str, issuing_state: str) -> dict | None: ...
+
+
+def _license_key(data, license_pair):
+    number, state = license_pair
+    if (data.account_type != "solo" or not isinstance(number, str)
+            or not number.strip() or not isinstance(state, str)):
+        raise InvalidLicense()
+    number, state = number.strip(), state.strip().upper()
+    if len(state) != 2 or not state.isascii() or not state.isalpha():
+        raise InvalidLicense()
+    return number, state
+
+
+def _check_appraiser_license(display_name, number, state, registry):
+    if registry is None:
+        raise RegistryUnavailable()
+    try:
+        record = registry.lookup(number, state)
+    except OSError:
+        raise RegistryUnavailable() from None
+    if not isinstance(record, dict):
+        raise InvalidLicense()
+    name = record.get("name")
+    if (record.get("license_number") != number or record.get("issuing_state") != state
+            or record.get("status") != "active" or not isinstance(name, str)
+            or name.casefold().split() != display_name.casefold().split()):
+        raise InvalidLicense()
+    reference = record.get("record_reference")
+    if not isinstance(reference, str) or not reference.strip():
+        raise RegistryUnavailable()
+    return number, state, reference
+
+
 def register_customer_without_offer(
     store, *, identity: SignedInIdentity, onboarding_data: InvitationOnboardingData,
-    now: datetime,
+    now: datetime, license_pair: tuple[str | None, str | None] | None = None,
+    registry: AppraiserRegistry | None = None, offer: dict | None = None,
 ) -> CustomerSignup:
-    """Persist account setup independently of any introductory credit decision."""
+    """Ordinary signup is free of grants. Only verified licenses can use an explicit offer."""
     if identity.email_verified is not True or not identity.identity_id.strip() or not identity.email.strip():
         raise CustomerInvitationActivationDenied()
     if not onboarding_data.display_name.strip() or not onboarding_data.phone_number.strip():
         raise ValueError("Name and phone number are required.")
+    # Perform external I/O before acquiring the SQLite write lock.
+    key = None
+    evidence = None
+    if license_pair is not None:
+        key = _license_key(onboarding_data, license_pair)
+        try:
+            evidence = _check_appraiser_license(onboarding_data.display_name, *key, registry)
+        except RegistryUnavailable:
+            # Keep the validated input for an explicit retry. Never infer a match.
+            pass
     with store.connection() as db:
         db.execute("BEGIN IMMEDIATE")
         _initialize(db)
@@ -687,15 +750,156 @@ def register_customer_without_offer(
             (identity.identity_id,),
         ).fetchone()
         if existing:
-            return CustomerSignup(existing["user_account_id"], existing["customer_account_id"],
-                                  0, "already_registered")
+            account_id = existing["customer_account_id"]
+            status = None
+            if key:
+                args = (account_id, *key)
+                if db.execute(
+                    "SELECT 1 FROM appraiser_verifications WHERE customer_account_id=? "
+                    "AND license_number=? AND issuing_state=?", args,
+                ).fetchone():
+                    status = "verified"
+                elif db.execute(
+                    "SELECT 1 FROM pending_appraiser_checks WHERE customer_account_id=? "
+                    "AND license_number=? AND issuing_state=?", args,
+                ).fetchone():
+                    status = "pending"
+                else:
+                    raise CustomerInvitationActivationDenied()
+            return CustomerSignup(existing["user_account_id"], account_id,
+                                  0, "already_registered", status)
         pending = db.execute(
             "SELECT expires_at FROM customer_invitations WHERE recipient_email=? COLLATE NOCASE AND status=?",
             (identity.email.strip(), _PENDING),
         )
         if any(now < datetime.fromisoformat(row["expires_at"]) for row in pending):
             raise CustomerInvitationActivationDenied(reason_code="invitation_required")
-        return _commit_onboarding(db, identity, onboarding_data, now, None)
+        signup = _commit_onboarding(db, identity, onboarding_data, now, None)
+        if key is None:
+            return signup
+        granted = 0
+        if evidence:
+            _save_verification(db, signup.customer_account_id, evidence, now)
+            granted = _grant_verified_license(db, signup.customer_account_id, offer, now)
+        else:
+            db.execute(
+                """INSERT INTO pending_appraiser_checks
+                   (customer_account_id, user_account_id, license_number, issuing_state)
+                   VALUES (?, ?, ?, ?)""",
+                (signup.customer_account_id, signup.user_account_id, *key),
+            )
+        return CustomerSignup(signup.user_account_id, signup.customer_account_id, granted,
+                              verification_status="verified" if evidence else "pending")
+
+
+def _save_verification(db, account_id, evidence, now):
+    number, state, reference = evidence
+    inserted = db.execute(
+        """INSERT INTO appraiser_verifications
+           (customer_account_id, license_number, issuing_state, verification_date, record_reference)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(issuing_state, license_number) DO NOTHING""",
+        (account_id, number, state, now.date().isoformat(), reference),
+    )
+    if inserted.rowcount != 1:
+        raise CustomerInvitationActivationDenied()
+
+
+def _pending_owner(db, identity_id, account_id):
+    row = db.execute(
+        """SELECT u.user_account_id, u.display_name, p.license_number, p.issuing_state
+           FROM pending_appraiser_checks p
+           JOIN entry_users u USING(user_account_id)
+           JOIN entry_accounts a USING(customer_account_id)
+           JOIN entry_memberships m USING(customer_account_id, user_account_id)
+           WHERE u.workos_user_id=? AND p.customer_account_id=?
+             AND a.active=1 AND m.active=1 AND m.role='owner'""",
+        (identity_id, account_id),
+    ).fetchone()
+    if row is None:
+        raise CustomerInvitationActivationDenied()
+    return tuple(row)
+
+
+class InvalidIntroductoryOffer(Exception):
+    """Configured terms must be explicit and supported by this ledger."""
+
+
+def _grant_verified_license(db, account_id, offer, now):
+    """Run inside the verification write transaction. Never use client-supplied terms."""
+    if offer is None:
+        return 0
+    if not isinstance(offer, dict):
+        raise InvalidIntroductoryOffer()
+    quantity = offer.get("grant_credits")
+    version = offer.get("version")
+    if (type(quantity) is not int or not 0 < quantity <= 2**63 - 1
+            or not isinstance(version, str) or not version.strip()
+            or offer.get("eligibility") != "verified_appraiser"
+            or offer.get("expiration") != "never"):
+        raise InvalidIntroductoryOffer()
+
+    row = db.execute(
+        """SELECT s.user_account_id, s.account_type, s.account_information,
+                  v.license_number, v.issuing_state
+           FROM customer_signup_accounts s
+           JOIN appraiser_verifications v USING(customer_account_id)
+           WHERE s.customer_account_id=?""", (account_id,),
+    ).fetchone()
+    if row is None:
+        raise CustomerInvitationActivationDenied()
+    user_id, kind, information, number, state = row
+    # BEGIN IMMEDIATE serializes eligibility and issuance. Also keep a unique
+    # license key independent of account, identity, offer version and balance.
+    if db.execute(
+        """SELECT 1 FROM appraiser_license_grants WHERE issuing_state=? AND license_number=?
+           UNION ALL SELECT 1 FROM customer_signup_grants WHERE user_account_id=?
+           UNION ALL SELECT 1 FROM customer_invitation_activations WHERE user_account_id=?""",
+        (state, number, user_id, user_id),
+    ).fetchone():
+        return 0
+
+    lot_id = str(uuid4())
+    timestamp = now.isoformat()
+    db.execute(
+        """INSERT INTO customer_signup_grants
+           (user_account_id, customer_account_id, account_type, account_information,
+            lot_id, granted_credits, granted_at) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (user_id, account_id, kind, information, lot_id, quantity, timestamp),
+    )
+    db.execute(
+        """INSERT INTO appraiser_license_grants
+           (issuing_state, license_number, lot_id, offer_version) VALUES (?, ?, ?, ?)""",
+        (state, number, lot_id, version),
+    )
+    db.execute(
+        "INSERT INTO cv_credit_lots(lot_id, account_id, payment_id, remaining) VALUES (?, ?, ?, ?)",
+        (lot_id, account_id, f"signup:{user_id}", quantity),
+    )
+    db.execute("INSERT INTO cv_credit_history(document) VALUES (?)", (json.dumps({
+        "kind": "introductory_credits_granted", "source": "signup", "invitation_id": None,
+        "customer_account_id": account_id, "lot_id": lot_id, "quantity": quantity,
+        "effective_at": timestamp, "offer_version": version, "onboarding_event": f"signup:{user_id}",
+        "license_number": number, "issuing_state": state,
+    }),))
+    return quantity
+
+
+def retry_appraiser_verification(store, *, identity_id, account_id, registry, now, offer=None):
+    with store.connection() as db:
+        original = _pending_owner(db, identity_id, account_id)
+    _, name, number, state = original
+    evidence = _check_appraiser_license(name, number, state, registry)
+    with store.connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        # Membership, applicant data or pending status may change during lookup.
+        if _pending_owner(db, identity_id, account_id) != original:
+            raise CustomerInvitationActivationDenied()
+        _initialize(db)
+        _save_verification(db, account_id, evidence, now)
+        granted = _grant_verified_license(db, account_id, offer, now)
+        db.execute("DELETE FROM pending_appraiser_checks WHERE customer_account_id=?", (account_id,))
+        return granted
 
 
 def _commit_onboarding(db, identity, data, now, quantity, invitation_id=None):

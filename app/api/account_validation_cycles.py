@@ -12,10 +12,6 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
 
-from app.api.customer_validation_entry import (
-    _account_context,
-    _selected_account,
-)
 from app.services.account_cycle_validation import (
     ROOT,
     CycleStore,
@@ -35,9 +31,13 @@ class NewCycleRequest(BaseModel):
     xml_text: str
     entitlement_id: str | None = None
     clarifies_request_key: str | None = None
+    roster_membership_id: str | None = None
 
 
 def _authorized(request, account_id):
+    # The entry module includes this router during its own initialization.
+    from app.api.customer_validation_entry import _account_context, _selected_account
+
     context = _account_context(request)
     _selected_account(context, account_id)
     return context
@@ -77,12 +77,20 @@ async def create_account_cycle(request: Request, customer_account_id: str):
             "default configuration.",
         )
 
+    membership_id = payload.roster_membership_id
+    if membership_id is not None:
+        store = CycleStore().store
+        with store.connection() as db:
+            if not store.active_membership_for_validation(db, membership_id, customer_account_id):
+                raise HTTPException(403, "An active roster membership is required.")
+
     try:
         cycle_id = await run_in_threadpool(
             partial(
                 submit_new_cycle,
                 account_id=customer_account_id,
                 entitlement_id=payload.entitlement_id,
+                **({"roster_membership_id": membership_id} if membership_id is not None else {}),
                 clarifies_request_key=payload.clarifies_request_key,
                 actor_id=context["user_account_id"],
                 package_name=payload.package_name,

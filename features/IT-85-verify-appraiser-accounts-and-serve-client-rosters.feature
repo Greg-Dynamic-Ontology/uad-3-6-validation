@@ -4,6 +4,7 @@ Feature: Verify appraiser accounts and serve client rosters
   I want appraiser accounts verified by license and linked to the clients they work for
   So that validation stays at the appraiser level while each client sees and pays for its own reports
 
+
   # References:
   # IT-79: commercial customer onboarding (signup and invitation).
   # IT-80: introductory grants and credit balances.
