@@ -104,6 +104,16 @@ def _active_accounts(store):
 def test_it_73_r3_s2_activate_a_valid_invitation(tmp_path, monkeypatch):
     # Background: the grant is configured as N credits (explicit test terms).
     monkeypatch.setenv("UAD_CUSTOMER_STORE", str(tmp_path / "customer-validation.sqlite3"))
+    # IS-5 requires an explicit activation policy even for the first valid attempt.
+    monkeypatch.setenv("UAD_ACTIVATION_MAX_FAILURES", "3")
+    monkeypatch.setenv("UAD_ACTIVATION_WINDOW_SECONDS", "60")
+
+    # IS-8 startup settings for the in-process landing-page client only.
+    monkeypatch.setenv("UAD_DEPLOYMENT_ENVIRONMENT", "test")
+    monkeypatch.setenv("WORKOS_CLIENT_ID", "client_test_it73")
+    monkeypatch.setenv("WORKOS_API_KEY", "sk_test_it73")
+    monkeypatch.setenv("WORKOS_COOKIE_PASSWORD", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+    monkeypatch.setenv("WORKOS_REDIRECT_URI", "http://testserver/auth/callback")
     store = CustomerValidationStore()
     terms = CustomerInvitationTerms(grant_credits=TEST_GRANT_CREDITS, lifetime=TEST_LIFETIME)
 

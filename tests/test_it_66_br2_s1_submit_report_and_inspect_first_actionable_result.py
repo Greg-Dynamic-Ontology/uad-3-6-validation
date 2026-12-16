@@ -38,8 +38,8 @@ SOURCE = (
     / "specs/fannie-mae/Appendix D-1 SF1_Appraisal"
     / "SF1_Appraisal_v1.4.xml"
 )
-RULE_ID = "UAD1001"
-ROW_ID = "0100.0007"
+RULE_ID = "UAD1002"
+ROW_ID = "0100.0009"
 
 
 def _read_db(store):
@@ -101,7 +101,7 @@ def _finding_signature(finding):
     return signature
 
 
-def _controlled_report(tmp_path):
+def _controlled_report(tmp_path, element="CityName"):
     assert SOURCE.is_file(), "SETUP: the published SF1 source is missing."
     source_bytes = SOURCE.read_bytes()
     parser = etree.XMLParser(
@@ -118,11 +118,13 @@ def _controlled_report(tmp_path):
         ".//m:PROPERTY[@ValuationUseType='SubjectProperty']",
         namespaces=ns,
     )
-    assert subjects, "SETUP: the source has no subject PROPERTY."
+    assert len(subjects) == 1, "SETUP: the source has no subject PROPERTY."
     addresses = subjects[0].findall("m:ADDRESS", ns)
     assert len(addresses) == 1, "SETUP: expected one subject ADDRESS."
-    lines = addresses[0].findall("m:AddressLineText", ns)
-    assert len(lines) == 1, "SETUP: expected one subject AddressLineText."
+    # IT-87 requires a street line before a paid cycle can start.
+    assert addresses[0].findtext("m:AddressLineText", "", ns).strip()
+    lines = addresses[0].findall(f"m:{element}", ns)
+    assert len(lines) == 1, f"SETUP: expected one subject {element}."
 
     # Change a temporary copy only. Preserve namespace prefixes and other data.
     addresses[0].remove(lines[0])
@@ -132,7 +134,7 @@ def _controlled_report(tmp_path):
     return upload, content, source_bytes
 
 
-def _reference_result(content, package_name):
+def _reference_result(content, package_name, rule=RULE_ID, row=ROW_ID, element="CityName"):
     """Run the real engine independently; never substitute it for the API."""
     from app.models.validation import ValidationRequest
     from app.services.account_cycle_validation import current_coverage
@@ -153,15 +155,15 @@ def _reference_result(content, package_name):
     matches = [
         finding
         for finding in reference["findings"]
-        if finding.get("rule_id") == RULE_ID
-        and finding.get("row_id") == ROW_ID
+        if finding.get("rule_id") == rule
+        and finding.get("row_id") == row
     ]
     assert len(matches) == 1, (
         "SETUP: the controlled report must produce exactly one "
-        "UAD1001 / 0100.0007 finding."
+        f"{rule} / {row} finding."
     )
     finding = matches[0]
-    assert finding["primary_data_element"] == "AddressLineText"
+    assert finding["primary_data_element"] == element
     assert finding["property_affected"] == "Subject"
     assert finding["violation_kind"] == "MissingRequiredValue"
     assert finding["data_location"]
@@ -225,6 +227,9 @@ def test_it_66_br2_s1_submit_report_and_inspect_first_actionable_result(
             "SETUP: this scenario requires an existing development credit."
         )
 
+    # Retain the original UAD1001 engine check independently of paid admission.
+    street_file, street_xml, _ = _controlled_report(tmp_path, "AddressLineText")
+    _reference_result(street_xml, street_file.name, "UAD1001", "0100.0007", "AddressLineText")
     upload, content, original_source = _controlled_report(tmp_path)
     digest = sha256(content).hexdigest()
     expected_coverage, expected_finding = _reference_result(content, upload.name)
