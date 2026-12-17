@@ -286,6 +286,30 @@ async def application_lifespan(application: FastAPI):
             yield {**(state or {}), "service_credentials": credentials, "shared_deployment": shared}
 
 
+_introductory_offer_lock = Lock()
+
+
+def configure_introductory_offer(application: FastAPI, terms: dict) -> None:
+    """Publish approved terms from server configuration only, without issuing credits."""
+    offer = onboarding.validated_introductory_offer(terms)
+    version = offer["version"]
+    with _introductory_offer_lock:
+        state = application.state
+        versions = getattr(state, "_introductory_offer_versions", {}).copy()
+        # Include any offer supplied directly by an earlier startup path.
+        current = getattr(state, "introductory_offer", None)
+        if current is not None:
+            active = onboarding.validated_introductory_offer(current)
+            versions.setdefault(active["version"], active)
+        if version in versions and versions[version] != offer:
+            raise onboarding.InvalidIntroductoryOffer()
+
+        # Retain prior versions independently of the active offer and caller's draft.
+        versions[version] = offer.copy()
+        state._introductory_offer_versions = versions
+        state.introductory_offer = offer
+
+
 app = FastAPI(title=settings.app_name, version="0.1.0")
 
 

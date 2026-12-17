@@ -948,6 +948,10 @@ def account_validation_page(request: Request, customer_account_id: str | None = 
         return result_page(request, customer_account_id, validation_cycle_id)
     from app.services.account_cycle_validation import CycleStore
     available_credits = CycleStore().available_credits(customer_account_id)
+    warning = _low_credit_warning(
+        context, account, available_credits,
+        getattr(request.app.state, "low_credit_threshold", None),
+    )
     validation_disabled = '' if available_credits else 'disabled'
     query = urlencode({"customer_account_id": customer_account_id})
     return HTMLResponse(f'''<!doctype html>
@@ -962,6 +966,7 @@ Signed in as {escape(context['display_name'])}</p>
 Customer account: {escape(account['label'])}</p>
 <p id="operating-mode" data-operating-mode="{escape(context['operating_mode'])}">
 {escape(context['operating_mode'].title())} mode</p>
+{warning}
 <button type="button" id="new-cycle-action" aria-controls="new-cycle-preparation" aria-expanded="false">
 New validation cycle</button>
 <section id="new-cycle-preparation" hidden><h2>Prepare a new validation cycle</h2>
@@ -998,7 +1003,7 @@ document.getElementById('submit-new-cycle').addEventListener('click', async (eve
     document.getElementById('submit-new-cycle').disabled = false;
   }}
 }});
-</script></body></html>''')
+</script></body></html>''', headers={"Cache-Control": "private, no-store", "Vary": "Cookie"})
 
 
 from app.api.account_validation_cycles import router as account_cycle_router
@@ -1016,14 +1021,9 @@ _CREDIT_PACKAGES = (
 )
 
 
-def _billing_account(request: Request, customer_account_id: str):
-    context = _account_context(request)
-    account = next(
-        (item for item in context["accounts"]
-         if item["customer_account_id"] == customer_account_id),
-        None,
-    )
-    if (
+def _can_purchase_credits(context, account, customer_account_id):
+    """Share the existing billing policy with the account warning."""
+    return not (
         account is None
         or context["operating_mode"] != OperatingMode.STANDARD.value
         or not any(
@@ -1039,7 +1039,38 @@ def _billing_account(request: Request, customer_account_id: str):
             ).result is AuthorizationResult.ALLOWED
             for role in account["roles"]
         )
-    ):
+    )
+
+
+def _low_credit_warning(context, account, available, threshold):
+    """IT-80R3S4. Only an explicit nonnegative integer enables the warning."""
+    if type(threshold) is not int or threshold < 0 or available > threshold:
+        return ""
+    account_id = account["customer_account_id"]
+    if available == 0:
+        message = "No validation credits remain."
+    else:
+        unit = "credit" if available == 1 else "credits"
+        message = f"Validation credits are running low. You have {available} {unit} left."
+    if _can_purchase_credits(context, account, account_id):
+        query = urlencode({"customer_account_id": account_id})
+        action = f'<a href="/credit-packages?{escape(query)}">View credit packages</a>'
+    else:
+        action = "Contact your billing administrator to add credits."
+    return (
+        '<aside role="status" data-testid="low-credit-warning">'
+        f'<p><strong>{message}</strong> {action}</p></aside>'
+    )
+
+
+def _billing_account(request: Request, customer_account_id: str):
+    context = _account_context(request)
+    account = next(
+        (item for item in context["accounts"]
+         if item["customer_account_id"] == customer_account_id),
+        None,
+    )
+    if not _can_purchase_credits(context, account, customer_account_id):
         raise HTTPException(
             403, "Active credit-purchasing permission in this customer account is required."
         )
@@ -1047,10 +1078,116 @@ def _billing_account(request: Request, customer_account_id: str):
     return context, account
 
 
+def _credit_history_html(db, account_id, available):
+    """Render account-owned ledger evidence without returning raw event documents."""
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cv_credit_history'"
+    ).fetchone():
+        return ""
+
+    entries = db.execute(
+        """SELECT event_id, document FROM cv_credit_history
+           WHERE json_extract(document, '$.customer_account_id') = ?
+           ORDER BY event_id""", (account_id,),
+    )
+    fields = {
+        "introductory_credits_granted": ("Grant", "onboarding_event"),
+        "purchased_credits_issued": ("Purchase", "purchase_id"),
+        "validation_credits_issued": ("Purchase", "payment_id"),
+        "validation_credit_consumed": ("Consumption", "validation_cycle_id"),
+        "validation_credit_restored": ("Restoration", "validation_cycle_id"),
+        "credit_adjustment": ("Adjustment", "adjustment_id"),
+    }
+    rows = []
+    seen = set()
+    total = 0
+    for event_id, document in entries:
+        event = json.loads(document)
+        kind = event.get("kind") or event.get("event_type")
+        if kind not in fields:
+            continue
+        label, origin_key = fields[kind]
+        quantity = event.get("quantity")
+        if type(quantity) is not int:
+            continue
+        if kind == "validation_credit_consumed":
+            quantity = -abs(quantity)
+        origin = event.get(origin_key)
+        if not origin and label == "Grant":
+            origin = event.get("invitation_id")
+        if not isinstance(origin, str) or not origin.strip():
+            origin = "Reference unavailable"
+        # A correction can reference only an earlier entry in this account.
+        corrects = event.get("corrects_event_id")
+        link = ""
+        if label == "Adjustment" and type(corrects) is int and corrects in seen:
+            link = f'<a href="#credit-event-{corrects}">{corrects}</a>'
+        seen.add(event_id)
+        total += quantity
+        rows.append(
+            f'<tr id="credit-event-{event_id}" data-testid="credit-history-entry">'
+            f'<th scope="row" data-testid="history-id">{event_id}</th>'
+            f'<td>{escape(str(event.get("effective_at") or "Unknown"))}</td>'
+            f'<td data-testid="history-kind">{label}</td>'
+            f'<td data-testid="history-quantity">{quantity:+d}</td>'
+            f'<td data-testid="history-origin">{escape(origin)}</td>'
+            f'<td data-testid="history-corrects">{link}</td></tr>'
+        )
+    if not rows:
+        return ""
+    difference = available - total
+    note = ""
+    if difference:
+        note = (
+            f"<p>Recorded changes total {total} credits. The available balance differs "
+            f"by {difference:+d} credits. Availability restrictions or lots without "
+            "recorded issuance can affect this difference.</p>"
+        )
+    return (
+        '<section data-testid="credit-history" aria-labelledby="credit-history-title">'
+        '<h2 id="credit-history-title">Credit history</h2>'
+        '<div style="overflow-x:auto"><table><thead><tr>'
+        '<th scope="col">Entry</th><th scope="col">Recorded at</th>'
+        '<th scope="col">Activity</th><th scope="col">Credit change</th>'
+        '<th scope="col">Origin</th><th scope="col">Corrects entry</th>'
+        '</tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>'
+        + note + '</section>'
+    )
+
+
 @router.get("/credit-packages", response_class=HTMLResponse)
 def credit_package_catalog(request: Request, customer_account_id: str):
     """Display approved package terms to an authorized account billing user."""
     context, account = _billing_account(request, customer_account_id)
+    from app.services.account_cycle_validation import account_credit_balance
+
+    can_review = any(
+        authorize_customer_activity(
+            CustomerAccountMembership(
+                human_user_id=context["user_account_id"],
+                customer_account_id=customer_account_id,
+                role=CustomerAccountRole(role),
+                active=True,
+            ),
+            customer_account_id,
+            CustomerAccountActivity.VIEW_CREDIT_BALANCES_AND_LEDGER_ACTIVITY,
+        ).result is AuthorizationResult.ALLOWED
+        for role in account["roles"]
+    )
+    with CustomerValidationStore().connection() as db:
+        # Use one read snapshot even when another user is purchasing credits.
+        db.execute("BEGIN")
+        balance = account_credit_balance(db, customer_account_id)
+        history = _credit_history_html(db, customer_account_id, balance.available) if can_review else ""
+    expired = (
+        f"<p>Expired complimentary credits: {balance.expired_complimentary}. "
+        "These credits are excluded from your available balance.</p>"
+        if balance.expired_complimentary else ""
+    )
+    other = (
+        f"<p>Credits with unrecorded or unclear origin: {balance.unclassified}</p>"
+        if balance.unclassified else ""
+    )
 
     rows = []
     for package_id, quantity, price_cents in _CREDIT_PACKAGES:
@@ -1070,6 +1207,14 @@ def credit_package_catalog(request: Request, customer_account_id: str):
 <body><main class="content-section">
 <h1>Validation credit packages</h1>
 <p>Customer account: {escape(account['label'])}</p>
+<section aria-labelledby="credit-balance-heading">
+<h2 id="credit-balance-heading">Current credit balance</h2>
+<p>Available validation credits: <strong data-testid="available-credit-balance">{balance.available}</strong></p>
+<p>Purchased credits: <strong data-testid="available-purchased-credits">{balance.purchased}</strong></p>
+<p>Complimentary credits: <strong data-testid="available-complimentary-credits">{balance.complimentary}</strong></p>
+{other}
+{expired}
+</section>
 <section data-testid="credit-package-catalog" aria-label="Available credit packages">
 <p>Catalog version: <span data-testid="catalog-version">{escape(_CREDIT_CATALOG_VERSION)}</span></p>
 <p>Currency: <span data-testid="catalog-currency">{escape(_CREDIT_CATALOG_CURRENCY)}</span></p>
@@ -1081,6 +1226,7 @@ def credit_package_catalog(request: Request, customer_account_id: str):
 </table>
 <p>Viewing these packages does not start a payment or add credits.</p>
 </section>
+{history}
 <p><a href="/">Home</a></p>
 </main></body></html>''', headers={"Cache-Control": "no-store", "Vary": "Cookie"})
 
@@ -1751,10 +1897,8 @@ def credit_purchase_receipt(request: Request, purchase_id: str, customer_account
             raise HTTPException(409, "A payment receipt is available after confirmed capture.")
         # Capture and issuance commit together. Read the current balance, not
         # the package quantity or a balance cached at the time of purchase.
-        balance = db.execute(
-            "SELECT COALESCE(SUM(remaining), 0) FROM cv_credit_lots WHERE account_id=?",
-            (customer_account_id,),
-        ).fetchone()[0]
+        from app.services.account_cycle_validation import account_credit_balance
+        balance = account_credit_balance(db, customer_account_id).available
     quote = purchase["accepted_quote"]
     cents = quote["price_cents"]
     amount = f"{cents // 100}.{cents % 100:02d}"

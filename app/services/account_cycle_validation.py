@@ -1,10 +1,11 @@
 """Durable account cycles around the existing validation lifecycle workers."""
 
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 from threading import RLock
 from types import SimpleNamespace
@@ -197,6 +198,110 @@ def _revision_cycle(db, account_id, entitlement_id, content):
     return open_cycle
 
 
+@dataclass(frozen=True)
+class CreditBalance:
+    purchased: int
+    complimentary: int
+    unclassified: int
+    expired_complimentary: int = 0
+
+    @property
+    def available(self):
+        return self.purchased + self.complimentary + self.unclassified
+
+
+def _classified_lots(db, account_id):
+    """Read availability and origin together, preserving existing lot order."""
+    tables = {row[0] for row in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' "
+        "AND name IN ('cv_credit_lots','cv_credit_history')"
+    )}
+    if "cv_credit_lots" not in tables:
+        return
+    if "cv_credit_history" not in tables:
+        # Older stores may have balances without issuance history.
+        yield from db.execute(
+            "SELECT lot_id, account_id, payment_id, remaining, NULL FROM cv_credit_lots "
+            "WHERE account_id=? AND remaining>0 ORDER BY rowid", (account_id,),
+        )
+        return
+
+    # Remaining already includes consumption. Group history before joining so
+    # multiple events cannot multiply a balance. Restrictions apply to whole lots.
+    as_of = now()
+    rows = db.execute(
+        """WITH events AS (
+               SELECT json_extract(document, '$.lot_id') AS lot_id,
+                      json_extract(document, '$.kind') AS kind,
+                      json_extract(document, '$.expires_at') AS expires_at
+               FROM cv_credit_history
+               WHERE json_extract(document, '$.customer_account_id') = :account
+           ), facts AS (
+               SELECT lot_id,
+                      MAX(kind IN ('credit_lot_held', 'credit_lot_expired',
+                                    'credit_lot_removed')) AS blocked,
+                      MAX(kind = 'purchased_credits_issued') AS purchased,
+                      MAX(kind = 'introductory_credits_granted') AS complimentary,
+                      MIN(CASE WHEN kind = 'introductory_credits_granted'
+                               THEN expires_at END) AS expires_at
+               FROM events WHERE lot_id IS NOT NULL
+               GROUP BY lot_id
+           )
+           SELECT l.lot_id, l.account_id, l.payment_id, l.remaining,
+                  CASE WHEN f.purchased AND NOT f.complimentary THEN 'purchased'
+                       WHEN f.complimentary AND NOT f.purchased THEN 'complimentary'
+                  END, f.expires_at
+           FROM cv_credit_lots l LEFT JOIN facts f ON f.lot_id = l.lot_id
+           WHERE l.account_id = :account AND l.remaining > 0
+             AND COALESCE(f.blocked, 0) = 0
+           ORDER BY l.rowid""",
+        {"account": account_id},
+    )
+    for row in rows:
+        # Use aware timestamps: SQLite date rounding loses subsecond boundaries.
+        deadline = row[5]
+        if deadline is not None and as_of >= datetime.fromisoformat(deadline):
+            yield (*row[:4], "expired_complimentary")
+        else:
+            yield row[:5]
+
+
+def _available_lots(db, account_id):
+    for lot in _classified_lots(db, account_id):
+        if lot[4] != "expired_complimentary":
+            yield lot
+
+
+def _select_credit_lot(db, payer_id):
+    """IT-80R3S2: rank eligible lots inside the existing debit transaction."""
+    policy = os.getenv("UAD_CREDIT_CONSUMPTION_ORDER")
+    if policy is None:
+        return next(_available_lots(db, payer_id), None)
+    if policy == "purchased_first":
+        priority = {"purchased": 0, "complimentary": 1}
+    elif policy == "complimentary_first":
+        priority = {"complimentary": 0, "purchased": 1}
+    else:
+        raise ValueError("Invalid credit consumption order.")
+
+    # min retains insertion order for ties. Older lots with no known origin
+    # remain usable after both explicitly classified origins.
+    return min(
+        _available_lots(db, payer_id),
+        key=lambda lot: priority.get(lot[4], 2),
+        default=None,
+    )
+
+
+def account_credit_balance(db, account_id):
+    """IT-80R3S1: classify by recorded issuance, never by payment ID format."""
+    totals = {"purchased": 0, "complimentary": 0, "unclassified": 0,
+              "expired_complimentary": 0}
+    for _, _, _, remaining, origin in _classified_lots(db, account_id):
+        totals[origin or "unclassified"] += remaining
+    return CreditBalance(**totals)
+
+
 class CycleStore:
     def __init__(self, store=None):
         self.store = store or CustomerValidationStore()
@@ -279,15 +384,7 @@ class CycleStore:
 
     def available_credits(self, account_id):
         with self.store.connection() as db:
-            if not db.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='cv_credit_lots'"
-            ).fetchone():
-                return 0
-            return db.execute(
-                "SELECT COALESCE(SUM(remaining),0) FROM cv_credit_lots "
-                "WHERE account_id=?",
-                (account_id,),
-            ).fetchone()[0]
+            return account_credit_balance(db, account_id).available
 
     def detail(self, cycle_id, account_id):
         with self.store.connection() as db:
@@ -496,8 +593,9 @@ class Repository:
 
 
 class CreditRepository:
-    def __init__(self, db, *, roster_membership_id=None):
+    def __init__(self, db, *, roster_membership_id=None, validation_cycle_id=None):
         self.db = db
+        self.validation_cycle_id = validation_cycle_id
         self.roster_membership_id = roster_membership_id
 
     def save(self, lot):
@@ -507,6 +605,8 @@ class CreditRepository:
         )
 
     def record(self, **event):
+        if self.validation_cycle_id is not None and event.get("event_type") == "validation_credit_consumed":
+            event["validation_cycle_id"] = self.validation_cycle_id
         if self.roster_membership_id is not None:
             event["roster_membership_id"] = self.roster_membership_id
         self.db.execute(
@@ -685,11 +785,7 @@ def submit_new_cycle(
                 if membership is None:
                     raise ValueError("An active roster membership is required.")
                 payer_id = membership["client_account_id"]
-            lot_row = db.execute(
-                "SELECT lot_id,account_id,payment_id,remaining FROM cv_credit_lots "
-                "WHERE account_id=? AND remaining>0 ORDER BY rowid LIMIT 1",
-                (payer_id,),
-            ).fetchone()
+            lot_row = _select_credit_lot(db, payer_id)
             if not lot_row:
                 if roster_membership_id is not None:
                     raise PermissionError(
@@ -746,8 +842,10 @@ def submit_new_cycle(
             repo,
         )
         if entitlement_id is None:
-            credit_lot = ValidationCreditLot(*lot_row)
-            credits = CreditRepository(db, roster_membership_id=roster_membership_id)
+            credit_lot = ValidationCreditLot(*lot_row[:4])
+            credits = CreditRepository(
+                db, roster_membership_id=roster_membership_id, validation_cycle_id=cycle_id,
+            )
             # The account-scoped retry check above runs under the same write lock.
             # Commit the original grant, debit and request identity together.
             db.execute(

@@ -36,6 +36,7 @@ import hashlib
 import json
 from math import ceil
 import os
+import re
 import secrets
 from urllib.parse import quote
 from uuid import uuid4
@@ -613,6 +614,8 @@ class CustomerSignup:
     granted_credits: int
     reason_code: str | None = None
     verification_status: str | None = None
+    # Stable grant identity, separate from credits added by this request.
+    grant_lot_id: str | None = None
 
 
 _ALREADY_USED = "introductory_offer_already_used"
@@ -717,6 +720,19 @@ def _matched_appraiser_license(display_name, number, state, registry):
     return (number, state, reference), name
 
 
+def _signup_grant_lot_id(db, user_id, account_id, license_key) -> str | None:
+    """Resolve a verified signup grant inside the same issuance transaction."""
+    row = db.execute(
+        """SELECT g.lot_id
+           FROM customer_signup_grants g
+           JOIN appraiser_license_grants l ON l.lot_id = g.lot_id
+           WHERE g.user_account_id = ? AND g.customer_account_id = ?
+             AND l.license_number = ? AND l.issuing_state = ?""",
+        (user_id, account_id, *license_key),
+    ).fetchone()
+    return row["lot_id"] if row else None
+
+
 def register_customer_without_offer(
     store, *, identity: SignedInIdentity, onboarding_data: InvitationOnboardingData,
     now: datetime, license_pair: tuple[str | None, str | None] | None = None,
@@ -773,14 +789,22 @@ def register_customer_without_offer(
                     status = "pending"
                 else:
                     raise CustomerInvitationActivationDenied()
-            return CustomerSignup(existing["user_account_id"], account_id,
-                                  0, "already_registered", status)
+            user_id = existing["user_account_id"]
+            lot_id = None
+            if status == "verified":
+                lot_id = _signup_grant_lot_id(db, user_id, account_id, key)
+            return CustomerSignup(user_id, account_id, 0, "already_registered", status,
+                                  grant_lot_id=lot_id)
         pending = db.execute(
             "SELECT expires_at FROM customer_invitations WHERE recipient_email=? COLLATE NOCASE AND status=?",
             (identity.email.strip(), _PENDING),
         )
         if any(now < datetime.fromisoformat(row["expires_at"]) for row in pending):
             raise CustomerInvitationActivationDenied(reason_code="invitation_required")
+        # IT-80R2S2: a prior invitation grant may have no signup account row.
+        # Keep the denial generic outside the service and leave ownership intact.
+        if evidence and offer is not None and _prior_grant(db, identity):
+            raise CustomerInvitationActivationDenied(reason_code=_ALREADY_USED)
         signup = _commit_onboarding(db, identity, onboarding_data, now, None)
         if key is None:
             return signup
@@ -795,8 +819,16 @@ def register_customer_without_offer(
                    VALUES (?, ?, ?, ?)""",
                 (signup.customer_account_id, signup.user_account_id, *key),
             )
+        lot_id = None
+        if granted:
+            lot_id = _signup_grant_lot_id(
+                db, signup.user_account_id, signup.customer_account_id, key,
+            )
+            if not lot_id:
+                raise RuntimeError("Missing grant reference during signup.")
         return CustomerSignup(signup.user_account_id, signup.customer_account_id, granted,
-                              verification_status="verified" if evidence else "pending")
+                              verification_status="verified" if evidence else "pending",
+                              grant_lot_id=lot_id)
 
 
 def _save_verification(db, account_id, evidence, now):
@@ -862,19 +894,47 @@ class InvalidIntroductoryOffer(Exception):
     """Configured terms must be explicit and supported by this ledger."""
 
 
-def _grant_verified_license(db, account_id, offer, now):
-    """Run inside the verification write transaction. Never use client-supplied terms."""
-    if offer is None:
-        return 0
+def _approved_expiration(value):
+    """Accept never or an explicit UTC instant with up to microsecond precision."""
+    if value == "never":
+        return value
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+        r"(?:[.][0-9]{1,6})?(?:Z|[+]00:00)", value
+    ):
+        raise InvalidIntroductoryOffer()
+    try:
+        return datetime.fromisoformat(value).isoformat()
+    except ValueError:
+        raise InvalidIntroductoryOffer() from None
+
+
+def validated_introductory_offer(offer: object) -> dict:
+    """Return an independent snapshot of the supported server-approved terms."""
     if not isinstance(offer, dict):
         raise InvalidIntroductoryOffer()
     quantity = offer.get("grant_credits")
     version = offer.get("version")
     if (type(quantity) is not int or not 0 < quantity <= 2**63 - 1
             or not isinstance(version, str) or not version.strip()
-            or offer.get("eligibility") != "verified_appraiser"
-            or offer.get("expiration") != "never"):
+            or offer.get("eligibility") != "verified_appraiser"):
         raise InvalidIntroductoryOffer()
+
+    return {
+        "version": version,
+        "grant_credits": quantity,
+        "eligibility": offer["eligibility"],
+        "expiration": _approved_expiration(offer.get("expiration")),
+    }
+
+
+def _grant_verified_license(db, account_id, offer, now):
+    """Run inside the verification write transaction. Never use client-supplied terms."""
+    if offer is None:
+        return 0
+    terms = validated_introductory_offer(offer)
+    quantity = terms["grant_credits"]
+    version = terms["version"]
 
     row = db.execute(
         """SELECT s.user_account_id, s.account_type, s.account_information,
@@ -917,6 +977,8 @@ def _grant_verified_license(db, account_id, offer, now):
         "kind": "introductory_credits_granted", "source": "signup", "invitation_id": None,
         "customer_account_id": account_id, "lot_id": lot_id, "quantity": quantity,
         "effective_at": timestamp, "offer_version": version, "onboarding_event": f"signup:{user_id}",
+        # Pin the original terms even if the configured offer later changes.
+        **({"expires_at": terms["expiration"]} if terms["expiration"] != "never" else {}),
         "license_number": number, "issuing_state": state,
     }),))
     return quantity

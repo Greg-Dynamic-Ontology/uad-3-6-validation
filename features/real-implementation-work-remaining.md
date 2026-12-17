@@ -26,7 +26,7 @@ references. Reuse an existing scenario's evidence wherever it proves the same cl
 | ID | Governing features | Work required for release |
 | --- | --- | --- |
 | WORK-01 | ~~IT-79~~, ~~IS-5~~ | Connect actual invitation delivery and persist the verified identity, account and membership through signup and activation. Demonstrate recovery after restart or retry without duplicate accounts or grants. Reuse the existing invitation handler and IS-5 protections. |
-| WORK-02 | ~~IT-85~~, IT-86 | Complete registration, registry verification and outage recovery. Enforce license uniqueness, roster history, client-specific visibility and charging the ordering account. Start roster graph work with IT-89R1S1–S3 below. |
+| WORK-02 | ~~IT-85~~, ~~IT-86~~ | Complete registration, registry verification and outage recovery. Enforce license uniqueness, roster history, client-specific visibility and charging the ordering account. Start roster graph work with IT-89R1S1–S3 below. |
 | WORK-03 | IT-80, IT-85R2, IS-5 | Apply the approved offer and one-grant-per-verified-license rules across entry paths. Complete expiration, consumption order and low-balance warnings. Reuse prior-grant and concurrency protections. |
 | WORK-04 | IT-81, IS-6 | Securely retain eligible submissions when credit is insufficient. Enforce ownership, expiry, deletion and content integrity. Require explicit resumption and prove a retry cannot charge or execute twice. |
 | WORK-05 | IT-82, IS-2 through IS-4 | Configure a real provider at the [checkout boundary](../app/api/customer_validation_entry.py). Preserve server-controlled purchase terms, verified payment evidence, destination checks and duplicate protection. Verify merchant payout separately from credit issuance. |
