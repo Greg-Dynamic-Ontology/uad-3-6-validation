@@ -2,6 +2,8 @@
 
 from datetime import datetime, timedelta, timezone
 import json
+import secrets
+import time
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
@@ -377,8 +379,465 @@ def _selected_account(context: dict, customer_account_id: str) -> dict:
     raise HTTPException(403, "An active validation membership in this customer account is required.")
 
 
+_APPRAISER_JURISDICTIONS = (
+    ("AL", "Alabama"),
+    ("AK", "Alaska"),
+    ("AS", "American Samoa"),
+    ("AZ", "Arizona"),
+    ("AR", "Arkansas"),
+    ("CA", "California"),
+    ("CO", "Colorado"),
+    ("CT", "Connecticut"),
+    ("DE", "Delaware"),
+    ("DC", "District of Columbia"),
+    ("FL", "Florida"),
+    ("GA", "Georgia"),
+    ("GU", "Guam"),
+    ("HI", "Hawaii"),
+    ("ID", "Idaho"),
+    ("IL", "Illinois"),
+    ("IN", "Indiana"),
+    ("IA", "Iowa"),
+    ("KS", "Kansas"),
+    ("KY", "Kentucky"),
+    ("LA", "Louisiana"),
+    ("ME", "Maine"),
+    ("MD", "Maryland"),
+    ("MA", "Massachusetts"),
+    ("MI", "Michigan"),
+    ("MN", "Minnesota"),
+    ("MS", "Mississippi"),
+    ("MO", "Missouri"),
+    ("MT", "Montana"),
+    ("NE", "Nebraska"),
+    ("NV", "Nevada"),
+    ("NH", "New Hampshire"),
+    ("NJ", "New Jersey"),
+    ("NM", "New Mexico"),
+    ("NY", "New York"),
+    ("NC", "North Carolina"),
+    ("ND", "North Dakota"),
+    ("MP", "Northern Mariana Islands"),
+    ("OH", "Ohio"),
+    ("OK", "Oklahoma"),
+    ("OR", "Oregon"),
+    ("PA", "Pennsylvania"),
+    ("PR", "Puerto Rico"),
+    ("RI", "Rhode Island"),
+    ("SC", "South Carolina"),
+    ("SD", "South Dakota"),
+    ("TN", "Tennessee"),
+    ("TX", "Texas"),
+    ("VI", "U.S. Virgin Islands"),
+    ("UT", "Utah"),
+    ("VT", "Vermont"),
+    ("VA", "Virginia"),
+    ("WA", "Washington"),
+    ("WV", "West Virginia"),
+    ("WI", "Wisconsin"),
+    ("WY", "Wyoming"),
+)
+
+
+_REGISTRATION_COOKIE = "__Host-uad-registration"
+_REGISTRATION_TTL = 600
+_REGISTRATION_PATH = "/account/appraiser-registration"
+
+
+def _registration_sign_in(request: Request, account_id: str):
+    from workos.session import seal_data
+
+    if not account_id.strip() or len(account_id) > 256:
+        raise HTTPException(400, "Invalid account selection.")
+    state = secrets.token_urlsafe(32)
+    response = _hosted_sign_in(request, state=state)
+    cookie = seal_data(
+        {"purpose": "appraiser-registration", "account": account_id,
+         "state": state, "issued": int(time.time())},
+        credentials_for(request)["WORKOS_COOKIE_PASSWORD"],
+    )
+    response.set_cookie(
+        _REGISTRATION_COOKIE, cookie, max_age=_REGISTRATION_TTL,
+        secure=True, httponly=True, samesite="lax", path="/",
+    )
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
+def registration_return(request: Request, cookie_password: str) -> str:
+    """Validate the browser-bound continuation before exchanging the code."""
+    from workos.session import unseal_data
+
+    states = request.query_params.getlist("state")
+    cookie = request.cookies.get(_REGISTRATION_COOKIE)
+    if cookie is None and not states:
+        return "/"
+    invalid = HTTPException(400, "Sign-in could not be confirmed. Please start again.")
+    if not cookie or len(states) != 1 or not states[0].isascii():
+        raise invalid
+    try:
+        saved = unseal_data(cookie, cookie_password)
+    except Exception:
+        raise invalid from None
+    if (not isinstance(saved, dict)
+            or saved.get("purpose") != "appraiser-registration"
+            or not isinstance(saved.get("state"), str)
+            or not secrets.compare_digest(saved["state"], states[0])
+            or not isinstance(saved.get("issued"), int)
+            or not 0 <= int(time.time()) - saved["issued"] < _REGISTRATION_TTL
+            or not isinstance(saved.get("account"), str) or not saved["account"]):
+        raise invalid
+    # Only this local page is permitted. The page checks current ownership.
+    return _REGISTRATION_PATH + "?" + urlencode({"customer_account_id": saved["account"]})
+
+
+def clear_registration_return(response: RedirectResponse) -> None:
+    response.delete_cookie(_REGISTRATION_COOKIE, path="/", secure=True,
+                           httponly=True, samesite="lax")
+
+
+@router.get(_REGISTRATION_PATH, response_class=HTMLResponse)
+def appraiser_registration_page(request: Request, customer_account_id: str):
+    """IT-86R1S1. Viewing registration neither looks up nor records a license."""
+    try:
+        context = _account_context(request, landing_only=True)
+    except HTTPException as error:
+        if error.status_code != 401:
+            raise
+        return _registration_sign_in(request, customer_account_id)
+    return _registration_form(context, customer_account_id, request=request)
+
+
+def _registration_context(identity_id):
+    store = CustomerValidationStore()
+    user = store.user_for_identity(identity_id)
+    if user is None:
+        raise HTTPException(403, "A registered account is required.")
+    return {**linked_account_context(store, user, landing_only=True), "identity_id": identity_id}
+
+
+def _registration_support_contact(request):
+    """Accept a public support mailbox from server configuration only."""
+    import re
+
+    address = getattr(request.app.state, "registration_support_email", None)
+    if address is None:
+        address = os.getenv("UAD_REGISTRATION_SUPPORT_EMAIL", "")
+    if (isinstance(address, str) and len(address) <= 254
+            and re.fullmatch(r"[A-Za-z0-9_+.-]+@[A-Za-z0-9-]+(?:[.][A-Za-z0-9-]+)+", address)):
+        return f'<a href="mailto:{escape(address)}">{escape(address)}</a>'
+    return "the UAD support contact provided by your account administrator"
+
+
+def _registration_review(request, context, account_id, *, number=None, state=None,
+                         confirmation=None):
+    from hashlib import sha256
+    from workos.session import seal_data, unseal_data
+    from app import main
+
+    owner = {"identity_id": context["identity_id"], "account_id": account_id,
+             "user_id": context["user_account_id"], "name": context["display_name"]}
+    session = request.cookies.get(main.SESSION_COOKIE_NAME)
+    if not session:
+        raise HTTPException(401, "Sign in to register.")
+    binding = sha256(session.encode()).hexdigest()
+    key = credentials_for(request)["WORKOS_COOKIE_PASSWORD"]
+    store = CustomerValidationStore()
+    registry = getattr(request.app.state, "asc_registry", None)
+    status_code = 200
+    action = escape(_REGISTRATION_PATH + "?" + urlencode({"customer_account_id": account_id}))
+    try:
+        if confirmation is None:
+            review = invitations.review_appraiser_registration(
+                store, owner=owner, registry=registry, number=number, state=state,
+            )
+            token = seal_data({
+                "purpose": "confirm-appraiser-license", "issued": int(time.time()),
+                "owner": owner, "session": binding, "review": review,
+            }, key)
+            content = f"""
+<h2>Review your ASC registry match</h2>
+<p>Confirm that this active license belongs to you.</p>
+<dl>
+<dt>Appraiser</dt><dd>{escape(review["registry_name"])}</dd>
+<dt>License number</dt><dd>{escape(number)}</dd>
+<dt>Issuing state or jurisdiction</dt><dd>{escape(state)}</dd>
+<dt>Status</dt><dd>Active</dd>
+</dl>
+<form method="post" action="{action}">
+<input type="hidden" name="confirmation" value="{escape(token, quote=True)}">
+<button type="submit">Confirm registration</button>
+</form>
+<p><a href="{action}">This is not my license. Enter different details.</a></p>"""
+        else:
+            try:
+                saved = unseal_data(confirmation, key)
+            except Exception:
+                raise HTTPException(400, "Invalid confirmation. Look up the license again.") from None
+            if (not isinstance(saved, dict)
+                    or saved.get("purpose") != "confirm-appraiser-license"
+                    or saved.get("owner") != owner
+                    or saved.get("session") != binding
+                    or type(saved.get("issued")) is not int
+                    or not 0 <= int(time.time()) - saved["issued"] < _REGISTRATION_TTL):
+                raise HTTPException(403, "Confirmation unavailable. Look up the license again.")
+            invitations.confirm_appraiser_registration(
+                store, owner=owner, registry=registry, review=saved["review"],
+                now=datetime.now(timezone.utc),
+                offer=getattr(request.app.state, "introductory_offer", None),
+            )
+            content = '<p role="status">Registration is complete. Your license is verified.</p>'
+    except invitations.RegistrationLicenseConflict:
+        status_code = 409
+        content = f"""
+<p role="alert">This license cannot be registered to this account.</p>
+<p>Check your license number and issuing state. If both are correct,
+contact {_registration_support_contact(request)} for help.</p>
+<p><a href="{action}">Return to license entry</a></p>"""
+    except invitations.CustomerInvitationActivationDenied:
+        raise HTTPException(403, "Registration cannot be completed for this account.") from None
+    except invitations.InvalidLicense:
+        # Show only the customer's own input. Never return the rejected ASC
+        # record, the reason for refusal, or a previous confirmation token.
+        return _registration_form(
+            context, account_id, number=number or "", state=state or "",
+            registry_mismatch=True,
+        )
+    except invitations.RegistryUnavailable:
+        return _registration_form(context, account_id, registry_unavailable=True)
+    except invitations.InvalidIntroductoryOffer:
+        raise HTTPException(503, "Introductory offer terms are unavailable.") from None
+
+    return _registration_result(content, status_code)
+
+
+def _registration_result(content: str, status_code: int) -> HTMLResponse:
+    return HTMLResponse(f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Appraiser registration | UAD 3.6</title>
+<style>
+body {{ margin:0; background:#f4f7fa; color:#183144; font:1rem/1.5 system-ui,sans-serif }}
+main {{ max-width:32rem; margin:6vh auto; padding:2rem; background:white;
+        border-top:4px solid #11695e; overflow-wrap:anywhere }}
+h1 {{ font-size:1.65rem }} h2 {{ font-size:1.25rem }}
+dt {{ font-weight:600 }} dd {{ margin:0 0 1rem }}
+button {{ padding:.75rem 1.2rem; background:#11695e; color:white;
+          font:inherit; border:0; border-radius:.3rem; cursor:pointer }}
+</style></head><body><main><strong>UAD 3.6</strong>
+<h1>Appraiser registration</h1>{content}</main></body></html>""",
+        status_code=status_code,
+        headers={"Cache-Control": "private, no-store", "Referrer-Policy": "same-origin",
+                 "Content-Security-Policy": "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"},
+    )
+
+
+@router.post(_REGISTRATION_PATH, response_class=HTMLResponse)
+async def check_registration_details(request: Request, customer_account_id: str):
+    """Validate the entry before lookup. Only an explicit confirmation can verify."""
+    from urllib.parse import parse_qs
+    from starlette.concurrency import run_in_threadpool
+
+    if (request.headers.getlist("origin") != [str(request.base_url).rstrip("/")]
+            or request.headers.getlist("sec-fetch-site") not in ([], ["same-origin"])):
+        raise HTTPException(403, "Registration requires a same-origin request.")
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != (
+        "application/x-www-form-urlencoded"
+    ):
+        raise HTTPException(415, "Submit the registration form.")
+    if len(request.query_params.getlist("customer_account_id")) != 1:
+        raise HTTPException(400, "Select one account.")
+    identity = await run_in_threadpool(_verified_identity, request)
+    if not identity:
+        raise HTTPException(401, "Sign in to register.")
+    if identity.get("email_verified") is not True:
+        raise HTTPException(403, "Verify your sign-in email first.")
+    context = await run_in_threadpool(_registration_context, str(identity["id"]))
+
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 4096:
+            raise HTTPException(413, "Registration details are too long.")
+        body.extend(chunk)
+    try:
+        form = parse_qs(body.decode("ascii"), keep_blank_values=True,
+                        max_num_fields=2, strict_parsing=True, errors="strict")
+    except ValueError:
+        raise HTTPException(400, "Invalid registration form.") from None
+    if set(form) == {"confirmation"} and len(form["confirmation"]) == 1:
+        return await run_in_threadpool(
+            _registration_review, request, context, customer_account_id,
+            confirmation=form["confirmation"][0],
+        )
+    if any(key not in {"license_number", "issuing_state"} or len(values) != 1
+           for key, values in form.items()):
+        raise HTTPException(400, "Submit one license number and one issuing state.")
+    number = form.get("license_number", [""])[0]
+    state = form.get("issuing_state", [""])[0]
+    return await run_in_threadpool(
+        _registration_form, context, customer_account_id,
+        number=number, state=state, submitted=True, request=request,
+    )
+
+
+def _registration_form(context: dict, customer_account_id: str, *,
+                       number: str = "", state: str = "", submitted: bool = False,
+                       request: Request | None = None,
+                       registry_mismatch: bool = False,
+                       registry_unavailable: bool = False):
+    if not any(
+        account["customer_account_id"] == customer_account_id and "owner" in account["roles"]
+        for account in context["accounts"]
+    ):
+        raise HTTPException(403, "An active account owner is required.")
+
+    store = CustomerValidationStore()
+    # Resolve account type from durable onboarding evidence, never from the URL.
+    with store.connection() as db:
+        solo = any(
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+            ).fetchone() and db.execute(
+                f"SELECT 1 FROM {table} WHERE customer_account_id=? "
+                "AND user_account_id=? AND account_type='solo'",
+                (customer_account_id, context["user_account_id"]),
+            ).fetchone()
+            for table in ("customer_signup_accounts", "customer_invitation_activations",
+                          "customer_signup_grants")
+        )
+    if not solo:
+        raise HTTPException(403, "A personal appraiser account is required.")
+    verification = store.appraiser_verification_for_account(customer_account_id)
+    if verification and verification["verified"]:
+        # IT-86R4S1. Only the owner's GET may display the saved registration.
+        if request is None or request.method != "GET" or submitted:
+            raise HTTPException(409, "This appraiser account is already verified.")
+        return _registration_result(
+            "<h2>Verified registration</h2><dl>"
+            f"<dt>License number</dt><dd>{escape(verification['license_number'])}</dd>"
+            f"<dt>Issuing state</dt><dd>{escape(verification['issuing_state'])}</dd>"
+            f"<dt>Verification date</dt><dd>{escape(verification['verification_date'])}</dd>"
+            "</dl>",
+            200,
+        )
+
+    retry = None
+    if not submitted and not registry_mismatch:
+        retry = invitations.pending_registration_details(
+            store, customer_account_id, context["user_account_id"],
+        )
+        if retry:
+            number, state = retry
+        elif registry_unavailable:
+            raise HTTPException(409, "Registration changed. Reopen the registration page.")
+
+    errors = {}
+    if registry_mismatch:
+        errors["registry"] = (
+            "We could not verify your license. Check your license number and issuing "
+            "state, then try again. If your account name needs correction, contact support."
+        )
+    elif submitted:
+        if not number.strip():
+            errors["license"] = "Enter your license number."
+        elif (not number.isascii() or not any(c.isalnum() for c in number)
+              or any(not c.isalnum() and c not in ".-" for c in number)):
+            errors["license"] = (
+                "Use only letters A–Z, digits, periods and hyphens in your license number."
+            )
+        if state not in dict(_APPRAISER_JURISDICTIONS):
+            errors["state"] = "Choose the issuing state or jurisdiction."
+            state = ""
+
+    def field_error(key):
+        if key not in errors:
+            return ""
+        return f'<p id="{key}-error" role="alert">{escape(errors[key])}</p>'
+
+    def error_attributes(key):
+        if key not in errors:
+            return ""
+        return f'aria-invalid="true" aria-describedby="{key}-error"'
+
+    pending_message = ""
+    if retry:
+        pending_message = (
+            '<p role="status">Verification is pending. We could not check the ASC registry '
+            'on your last attempt. Your details are saved. Retry later without entering '
+            'them again, or correct them below.</p>'
+        )
+    if submitted and not errors:
+        return _registration_review(request, context, customer_account_id,
+                                    number=number, state=state)
+    action = _REGISTRATION_PATH + "?" + urlencode({"customer_account_id": customer_account_id})
+    options = "".join(
+        f'<option value="{code}"{" selected" if state == code else ""}>{escape(label)} ({code})</option>'
+        for code, label in _APPRAISER_JURISDICTIONS
+    )
+    return HTMLResponse(
+        f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Appraiser registration | UAD 3.6</title>
+<style>
+body {{ margin:0; background:#f4f7fa; color:#183144; font:1rem/1.5 system-ui,sans-serif }}
+main {{ max-width:32rem; margin:6vh auto; padding:2rem; background:white;
+        border-top:4px solid #11695e; box-shadow:0 4px 20px #102d4110 }}
+h1 {{ font-size:1.65rem; margin:.4rem 0 1rem }}
+label {{ display:block; margin:1.25rem 0 .4rem; font-weight:600 }}
+input,select {{ box-sizing:border-box; width:100%; padding:.7rem; font:inherit;
+                border:1px solid #687b89; border-radius:.3rem; background:white }}
+:focus-visible {{ outline:3px solid #11695e; outline-offset:2px }}
+button {{ margin-top:1.5rem; padding:.75rem 1.2rem; background:#11695e; color:white;
+          font:inherit; border:0; border-radius:.3rem; cursor:pointer }}
+[role="alert"] {{ color:#98251f; margin:.4rem 0 }}
+[aria-invalid="true"] {{ border:2px solid #98251f }}
+</style>
+</head>
+<body>
+<main>
+<strong>UAD 3.6</strong>
+<h1>Appraiser registration</h1>
+<p>Your name in the ASC National Registry must match the name on your account.</p>
+<p>Account name<br><strong>{escape(context["display_name"])}</strong></p>
+{field_error("registry")}
+{pending_message}
+<form method="post" action="{escape(action)}">
+<label for="license-number">License number</label>
+<input id="license-number" name="license_number" type="text" autocomplete="off"
+       value="{escape(number, quote=True)}" autocapitalize="none" spellcheck="false"
+       {error_attributes("license")} required>
+{field_error("license")}
+<label for="issuing-state">Issuing state or jurisdiction</label>
+<select id="issuing-state" name="issuing_state" {error_attributes("state")} required>
+<option value="" disabled{"" if state else " selected"}>Choose a state or jurisdiction</option>
+{options}
+</select>
+{field_error("state")}
+<button type="submit">{"Retry lookup" if retry else "Look up license"}</button>
+</form>
+</main>
+</body>
+</html>""",
+        status_code=503 if registry_unavailable else (422 if errors else 200),
+        # Send Origin on same-origin form POSTs. Never send a referrer off-site.
+        headers={"Cache-Control": "private, no-store", "Referrer-Policy": "same-origin",
+                 "Content-Security-Policy": "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"},
+    )
+
+
 @router.get("/login")
 def start_customer_sign_in(request: Request):
+    response = _hosted_sign_in(request)
+    if _REGISTRATION_COOKIE in request.cookies:
+        clear_registration_return(response)
+    return response
+
+
+def _hosted_sign_in(request: Request, *, state: str | None = None):
     from app import main
 
     required = ("WORKOS_API_KEY", "WORKOS_CLIENT_ID", "WORKOS_COOKIE_PASSWORD", "WORKOS_REDIRECT_URI")
@@ -389,6 +848,7 @@ def start_customer_sign_in(request: Request):
     )
     authorization_url = workos.user_management.get_authorization_url(
         provider="authkit", redirect_uri=credentials_for(request)["WORKOS_REDIRECT_URI"],
+        **({"state": state} if state is not None else {}),
     )
     return RedirectResponse(authorization_url, status_code=303)
 

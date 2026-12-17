@@ -681,6 +681,7 @@ def workos_authentication_callback(
             },
         )
 
+    destination = customer_validation_entry.registration_return(request, cookie_password)
     diagnostic_secrets = [api_key, cookie_password, code]
     stage = "create WorkOS client"
     try:
@@ -735,7 +736,11 @@ def workos_authentication_callback(
             },
         )
 
-    response = RedirectResponse(url="/", status_code=303)
+    response = RedirectResponse(url=destination, status_code=303)
+    if destination != "/":
+        customer_validation_entry.clear_registration_return(response)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=sealed_session,

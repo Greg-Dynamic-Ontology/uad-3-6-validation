@@ -691,6 +691,13 @@ def _license_key(data, license_pair):
 
 
 def _check_appraiser_license(display_name, number, state, registry):
+    """Keep the IT-85 evidence tuple for signup and verification retries."""
+    evidence, _ = _matched_appraiser_license(display_name, number, state, registry)
+    return evidence
+
+
+def _matched_appraiser_license(display_name, number, state, registry):
+    """Return evidence and the original ASC name from the same validated lookup."""
     if registry is None:
         raise RegistryUnavailable()
     try:
@@ -707,7 +714,7 @@ def _check_appraiser_license(display_name, number, state, registry):
     reference = record.get("record_reference")
     if not isinstance(reference, str) or not reference.strip():
         raise RegistryUnavailable()
-    return number, state, reference
+    return (number, state, reference), name
 
 
 def register_customer_without_offer(
@@ -805,7 +812,37 @@ def _save_verification(db, account_id, evidence, now):
         raise CustomerInvitationActivationDenied()
 
 
+def _requires_registration_review(db, account_id):
+    # Prior IT-85 signup rows keep their original retry semantics.
+    return bool(db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='appraiser_registration_reviews'"
+    ).fetchone() and db.execute(
+        "SELECT 1 FROM appraiser_registration_reviews WHERE customer_account_id=?",
+        (account_id,),
+    ).fetchone())
+
+
+def pending_registration_details(store, account_id, user_id):
+    """Return only the signed-in owner's pending browser entry, without writing."""
+    with store.connection() as db:
+        if not _requires_registration_review(db, account_id):
+            return None
+        row = db.execute(
+            """SELECT p.license_number, p.issuing_state
+               FROM pending_appraiser_checks p
+               JOIN entry_accounts a USING(customer_account_id)
+               JOIN entry_memberships m USING(customer_account_id, user_account_id)
+               WHERE p.customer_account_id=? AND p.user_account_id=?
+                 AND a.active=1 AND m.active=1 AND m.role='owner'""",
+            (account_id, user_id),
+        ).fetchone()
+        return tuple(row) if row else None
+
+
 def _pending_owner(db, identity_id, account_id):
+    # The direct IT-85 retry must never bypass IT-86's confirmation page.
+    if _requires_registration_review(db, account_id):
+        raise CustomerInvitationActivationDenied()
     row = db.execute(
         """SELECT u.user_account_id, u.display_name, p.license_number, p.issuing_state
            FROM pending_appraiser_checks p
@@ -883,6 +920,140 @@ def _grant_verified_license(db, account_id, offer, now):
         "license_number": number, "issuing_state": state,
     }),))
     return quantity
+
+
+def _registration_owner(db, identity_id, account_id, user_id, name):
+    owner = db.execute(
+        """SELECT 1 FROM entry_users u
+           JOIN entry_memberships m USING(user_account_id)
+           JOIN entry_accounts a USING(customer_account_id)
+           WHERE u.workos_user_id=? AND u.user_account_id=? AND u.display_name=?
+             AND a.customer_account_id=? AND a.active=1 AND m.active=1 AND m.role='owner'""",
+        (identity_id, user_id, name, account_id),
+    ).fetchone()
+    if not owner or not any(
+        db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                   (table,)).fetchone() and db.execute(
+            f"SELECT 1 FROM {table} WHERE customer_account_id=? "
+            "AND user_account_id=? AND account_type='solo'", (account_id, user_id),
+        ).fetchone()
+        for table in ("customer_signup_accounts", "customer_invitation_activations",
+                      "customer_signup_grants")
+    ):
+        raise CustomerInvitationActivationDenied()
+    pending = db.execute(
+        "SELECT user_account_id, license_number, issuing_state FROM pending_appraiser_checks "
+        "WHERE customer_account_id=?", (account_id,),
+    ).fetchone()
+    if pending and pending[0] != user_id:
+        raise CustomerInvitationActivationDenied()
+    return list(pending) if pending else None
+
+
+def _save_registration_outage(store, owner, pending, number, state):
+    """Record only retry input, never a match, confirmation or grant."""
+    account_id = owner["account_id"]
+    with store.connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if (_registration_owner(db, **owner) != pending or db.execute(
+                "SELECT 1 FROM appraiser_verifications WHERE customer_account_id=?",
+                (account_id,),
+        ).fetchone()):
+            raise CustomerInvitationActivationDenied()
+        # The marker contains no duplicate license data. Confirmation deletes
+        # the pending row and its marker together via the cascading foreign key.
+        db.execute("""CREATE TABLE IF NOT EXISTS appraiser_registration_reviews (
+            customer_account_id TEXT PRIMARY KEY NOT NULL
+                REFERENCES pending_appraiser_checks(customer_account_id) ON DELETE CASCADE
+        )""")
+        db.execute(
+            """INSERT INTO pending_appraiser_checks
+               (customer_account_id, user_account_id, license_number, issuing_state)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(customer_account_id) DO UPDATE SET
+                   license_number=excluded.license_number, issuing_state=excluded.issuing_state""",
+            (account_id, owner["user_id"], number, state),
+        )
+        db.execute(
+            """INSERT INTO appraiser_registration_reviews(customer_account_id)
+               VALUES (?) ON CONFLICT(customer_account_id) DO NOTHING""",
+            (account_id,),
+        )
+
+
+def _lookup_registration(store, owner, pending, registry, number, state):
+    try:
+        return _matched_appraiser_license(owner["name"], number, state, registry)
+    except RegistryUnavailable:
+        _save_registration_outage(store, owner, pending, number, state)
+        raise
+
+
+class RegistrationLicenseConflict(CustomerInvitationActivationDenied):
+    """A matched license cannot be assigned to the requesting account."""
+
+
+def _require_available_registration(db, account_id, number, state):
+    # Never retrieve identifying information about the other account.
+    if db.execute(
+        """SELECT 1 FROM appraiser_verifications
+           WHERE issuing_state=? AND license_number=? AND customer_account_id<>?""",
+        (state, number, account_id),
+    ).fetchone():
+        raise RegistrationLicenseConflict()
+
+
+def review_appraiser_registration(store, *, owner, registry, number, state):
+    """Keep prior pending input unless the new lookup cannot complete."""
+    with store.connection() as db:
+        pending = _registration_owner(db, **owner)
+    evidence, registry_name = _lookup_registration(store, owner, pending, registry, number, state)
+    # Require a valid ASC match before disclosing a registration refusal.
+    with store.connection() as db:
+        if _registration_owner(db, **owner) != pending:
+            raise CustomerInvitationActivationDenied()
+        _require_available_registration(db, owner["account_id"], number, state)
+    return {"evidence": list(evidence), "pending": pending, "registry_name": registry_name}
+
+
+def confirm_appraiser_registration(store, *, owner, registry, review, now, offer):
+    """Recheck the displayed evidence and serialize verification and issuance."""
+    account_id = owner["account_id"]
+    number, state, reference = review["evidence"]
+
+    def already_confirmed(db):
+        pending = _registration_owner(db, **owner)
+        verified = db.execute(
+            "SELECT license_number, issuing_state, record_reference "
+            "FROM appraiser_verifications WHERE customer_account_id=?", (account_id,),
+        ).fetchone()
+        if verified:
+            if tuple(verified) != (number, state, reference):
+                raise CustomerInvitationActivationDenied()
+            return True
+        if pending != review["pending"]:
+            raise CustomerInvitationActivationDenied()
+        # Also runs inside BEGIN IMMEDIATE to cover a concurrent registration.
+        _require_available_registration(db, account_id, number, state)
+        return False
+
+    with store.connection() as db:
+        if already_confirmed(db):
+            return 0
+    evidence, registry_name = _lookup_registration(
+        store, owner, review["pending"], registry, number, state,
+    )
+    if evidence != (number, state, reference) or registry_name != review.get("registry_name"):
+        raise InvalidLicense()
+    with store.connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if already_confirmed(db):
+            return 0
+        _initialize(db)
+        _save_verification(db, account_id, evidence, now)
+        granted = _grant_verified_license(db, account_id, offer, now)
+        db.execute("DELETE FROM pending_appraiser_checks WHERE customer_account_id=?", (account_id,))
+        return granted
 
 
 def retry_appraiser_verification(store, *, identity_id, account_id, registry, now, offer=None):
