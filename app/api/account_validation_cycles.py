@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
 
@@ -18,6 +18,7 @@ from app.services.account_cycle_validation import (
     UndeliveredValidation,
     submit_new_cycle,
 )
+from app.services.pending_submissions import PendingSubmission
 from app.services.validation import validation_service
 
 
@@ -41,6 +42,68 @@ def _authorized(request, account_id):
     context = _account_context(request)
     _selected_account(context, account_id)
     return context
+
+
+@router.post("/pending-submissions/{pending_id}/resume", status_code=201)
+async def resume_pending(request: Request, pending_id: str, customer_account_id: str):
+    from contextlib import nullcontext
+    from uuid import UUID
+    from app.adapters.customer_validation_store import CustomerValidationStore
+    from app.api.customer_validation_entry import linked_account_context, _selected_account
+
+    actor = _authorized(request, customer_account_id)["user_account_id"]
+    origin = request.headers.get("origin")
+    if ((origin is not None and origin != str(request.base_url).rstrip("/"))
+            or request.headers.get("sec-fetch-site", "same-origin") != "same-origin"):
+        raise HTTPException(403, "Same-origin requests only.")
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        raise HTTPException(415, "JSON required.")
+    try:
+        if str(UUID(pending_id)) != pending_id:
+            raise ValueError
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(422, "Invalid resumption request.") from None
+    if body != {"customer_account_id": customer_account_id}:
+        raise HTTPException(403, "Only the authorized account may be supplied.")
+    key = request.headers.get("Idempotency-Key", "")
+    if not key.strip() or len(key) > 256:
+        raise HTTPException(422, "Provide a resumption request key.")
+    state = request.app.state
+    if Path(state.configuration_file).resolve() != (ROOT / "config/configuration.ttl").resolve():
+        raise HTTPException(503, "The governed configuration is required.")
+
+    def reauthorize(db):
+        # Use the same permissions and transaction as cycle acceptance.
+        class AccountView(CustomerValidationStore):
+            def connection(self):
+                return nullcontext(db)
+
+        user = db.execute("SELECT * FROM entry_users WHERE user_account_id=?", (actor,)).fetchone()
+        if user is None:
+            raise HTTPException(403, "Current validation permission is required.")
+        _selected_account(linked_account_context(AccountView(), dict(user)), customer_account_id)
+
+    try:
+        cycle_id = await run_in_threadpool(
+            submit_new_cycle, account_id=customer_account_id, actor_id=actor,
+            request_key=key, package_name=None, content=None, resume_id=pending_id,
+            reauthorize=reauthorize, pending_policy=getattr(state, "pending_submission_policy", None),
+            pending_key=getattr(state, "pending_submission_key", None),
+        )
+    except HTTPException:
+        raise
+    except PermissionError:
+        raise HTTPException(402, "A validation credit is required. No validation started.") from None
+    except ValueError:
+        raise HTTPException(409, "Cannot resume this request. Check cycle history. "
+                            "An expired report requires a new upload.") from None
+    except Exception:
+        raise HTTPException(503, "Check cycle history and credit balance before retrying.") from None
+    return JSONResponse(
+        status_code=201, headers={"Cache-Control": "private, no-store", "Vary": "Cookie"},
+        content={"customer_account_id": customer_account_id, "validation_cycle_id": cycle_id},
+    )
 
 
 @router.post("/validation-cycles", status_code=201)
@@ -84,10 +147,20 @@ async def create_account_cycle(request: Request, customer_account_id: str):
             if not store.active_membership_for_validation(db, membership_id, customer_account_id):
                 raise HTTPException(403, "An active roster membership is required.")
 
+    retention = {}
+    if membership_id is None and payload.entitlement_id is None:
+        policy = getattr(request.app.state, "pending_submission_policy", None)
+        if isinstance(policy, dict) and policy.get("enabled") is True:
+            retention = {
+                "pending_policy": policy.copy(),
+                "pending_key": getattr(request.app.state, "pending_submission_key", None),
+            }
+
     try:
         cycle_id = await run_in_threadpool(
             partial(
                 submit_new_cycle,
+                **retention,
                 account_id=customer_account_id,
                 entitlement_id=payload.entitlement_id,
                 **({"roster_membership_id": membership_id} if membership_id is not None else {}),
@@ -100,6 +173,35 @@ async def create_account_cycle(request: Request, customer_account_id: str):
                 ),
             )
         )
+        if isinstance(cycle_id, PendingSubmission):
+            # Import locally because the entry module includes this router.
+            from app.api.customer_validation_entry import _can_purchase_credits, _selected_account
+
+            account = _selected_account(context, customer_account_id)
+            content = {
+                "status": "pending",
+                "pending_submission_id": cycle_id.submission_id,
+                "retention_deadline": cycle_id.deadline,
+                "detail": (
+                    "Your account needs a validation credit. Paid validation has not started. "
+                    "Your report is saved pending explicit resumption."
+                ),
+            }
+            # IT-81R2S1: only the account travels to the catalog. The catalog
+            # and subsequent payment operations enforce their own authorization.
+            if _can_purchase_credits(context, account, customer_account_id):
+                query = urlencode({"customer_account_id": customer_account_id})
+                content["purchase_url"] = f"/credit-packages?{query}"
+            else:
+                content["detail"] += (
+                    " Ask an authorized billing administrator to purchase credits for this account. "
+                    "Once credits are available, resume your report before the retention deadline."
+                )
+            return JSONResponse(
+                status_code=402,
+                headers={"Cache-Control": "private, no-store", "Vary": "Cookie"},
+                content=content,
+            )
     except PermissionError as error:
         raise HTTPException(402, str(error))
     except ValueError as error:

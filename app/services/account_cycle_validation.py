@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 from xml.etree import ElementTree as ET
 
+from app.services import pending_submissions
 from app.services.validation import NAMESPACE
 
 from rdflib import Graph, RDF, RDFS
@@ -377,6 +378,7 @@ class CycleStore:
             """)
             # Serialize discovery and addition for concurrent first requests.
             db.execute("BEGIN IMMEDIATE")
+            pending_submissions.initialize_pending(db)
             columns = {row[1] for row in db.execute("PRAGMA table_info(cv_validation_entitlements)")}
             for column in ("address_normalization_version", "subject_address_hash"):
                 if column not in columns:
@@ -696,13 +698,21 @@ class UndeliveredValidation(RuntimeError):
 def submit_new_cycle(
     *, account_id, actor_id, package_name, content, request_key, entitlement_id=None,
     clarifies_request_key=None, roster_membership_id=None,
+    pending_policy=None, pending_key=None, resume_id=None, reauthorize=None,
 ):
     """Commit acceptance, execute validation, and retain its actual outcome."""
     store = CycleStore()
     store.initialize()
-    request_digest = sha256(
-        package_name.encode() + b"\0" + content
-    ).hexdigest()
+    if resume_id is not None:
+        if any(v is not None for v in (package_name, content, entitlement_id,
+                                       clarifies_request_key, roster_membership_id)):
+            raise ValueError("Resumption cannot substitute report details.")
+        package_name = f"pending-{resume_id}.xml"
+        request_digest = sha256(encoded(["resume", account_id, actor_id, resume_id]).encode()).hexdigest()
+    else:
+        request_digest = sha256(
+            package_name.encode() + b"\0" + content
+        ).hexdigest()
     if entitlement_id is not None:
         request_digest = sha256(encoded([entitlement_id, request_digest]).encode()).hexdigest()
     if clarifies_request_key is not None:
@@ -716,6 +726,8 @@ def submit_new_cycle(
 
     with store.store.connection() as db:
         db.execute("BEGIN IMMEDIATE")
+        if resume_id is not None:
+            reauthorize(db)
         # Serialize acceptance with termination, including a change after the HTTP check.
         if roster_membership_id is not None and not store.store.active_membership_for_validation(
             db, roster_membership_id, account_id
@@ -733,6 +745,13 @@ def submit_new_cycle(
                 )
             return existing[1]
 
+        # Never turn a retry of a retained request into a paid execution.
+        retained = pending_submissions.existing_pending(
+            db, account_id, actor_id, request_key, request_digest, now()
+        )
+        if retained is not None:
+            return retained
+
         conflict = db.execute(
             "SELECT request_digest FROM cv_address_conflicts WHERE account_id=? AND request_key=?",
             (account_id, request_key),
@@ -742,6 +761,43 @@ def submit_new_cycle(
                 raise ValueError("Request key already identifies a different address conflict.")
             raise AddressConflict("The subject address requires correction with a new request key.")
 
+        if resume_id is not None:
+            # IT-81R3S3. The request digest binds the operation, account,
+            # authenticated actor and pending ID independently of the HTTP key.
+            # BEGIN IMMEDIATE covers both this lookup and first acceptance.
+            # A compensated attempt must not shadow a subsequent paid retry.
+            accepted = db.execute(
+                """SELECT DISTINCT r.cycle_id
+                   FROM cv_requests AS r
+                   JOIN cv_validation_entitlements AS e
+                     ON e.account_id=r.account_id AND e.initial_cycle_id=r.cycle_id
+                   JOIN cv_pending_submissions AS p
+                     ON p.customer_account_id=r.account_id
+                   WHERE r.account_id=? AND r.request_digest=?
+                     AND p.pending_submission_id=? AND p.actor_id=?
+                     AND p.status IN ('resuming', 'resumed')
+                     AND e.reversed_at IS NULL
+                   LIMIT 2""",
+                (account_id, request_digest, resume_id, actor_id),
+            ).fetchall()
+            if len(accepted) > 1:
+                raise ValueError("Ambiguous resumption history.")
+            if accepted:
+                # Reserve this additional key for the same operation. All key
+                # conflict checks above still apply, including upload retries.
+                accepted_id = accepted[0][0]
+                db.execute(
+                    """INSERT INTO cv_requests
+                       (account_id, request_key, request_digest, cycle_id)
+                       VALUES (?, ?, ?, ?)""",
+                    (account_id, request_key, request_digest, accepted_id),
+                )
+                return accepted_id
+
+            content = pending_submissions.claim_pending(
+                db, submission_id=resume_id, account_id=account_id, actor_id=actor_id,
+                policy=pending_policy, key=pending_key, now=now(),
+            )
         if entitlement_id is not None:
             if clarifies_request_key is not None:
                 pending = db.execute(
@@ -787,6 +843,8 @@ def submit_new_cycle(
                 payer_id = membership["client_account_id"]
             lot_row = _select_credit_lot(db, payer_id)
             if not lot_row:
+                if resume_id is not None:
+                    raise PermissionError("A validation credit is required. The report remains pending until expiry.")
                 if roster_membership_id is not None:
                     raise PermissionError(
                         "The ordering client must add validation credits. "
@@ -794,9 +852,20 @@ def submit_new_cycle(
                         "Ask the client to purchase credits, then submit the report again "
                         "once the credits are available."
                     )
+                if pending_policy is not None:
+                    retained = pending_submissions.retain_pending(
+                        db, account_id=account_id, actor_id=actor_id,
+                        request_key=request_key, digest=request_digest, content=content,
+                        policy=pending_policy, key=pending_key, now=now(),
+                        check_report=lambda data: _subject_hash(data, ADDRESS_VERSION),
+                    )
+                    if retained is not None:
+                        return retained
                 raise PermissionError(
-                    "An available account validation credit is required "
-                    "to start a new cycle."
+                    "Your account has no available validation credits. "
+                    "Validation did not start. Your report was not saved for resumption. "
+                    "Ask your billing administrator to purchase credits, then submit "
+                    "the report again once the credits are available."
                 )
 
             subject_hash = _subject_hash(content, ADDRESS_VERSION)
@@ -884,7 +953,7 @@ def submit_new_cycle(
             load_required_rules.cache_clear()
             selected_coverage = current_coverage()
             failure_reason = "The submitted XML could not be decoded."
-            xml_text = content.decode("utf-8-sig")
+            xml_text = content.decode("utf-8" if resume_id is not None else "utf-8-sig")
             failure_reason = "The validation engine did not return a result."
             run = validation_service.validate(
                 ValidationRequest(
@@ -945,6 +1014,7 @@ def submit_new_cycle(
                 "validation_cycle_id": cycle_id,
                 "validation_attempt_id": attempt.validation_attempt_id,
                 "validation_run_id": run.run_id,
+                **({"pending_submission_id": resume_id} if resume_id is not None else {}),
                 # Preserve the exact relationship for this result, even after the roster changes.
                 **({"roster_membership_id": roster_membership_id}
                    if roster_membership_id is not None else {}),
@@ -964,6 +1034,10 @@ def submit_new_cycle(
                     encoded(document),
                 ),
             )
+            if resume_id is not None:
+                pending_submissions.change_status(
+                    db, resume_id, account_id, actor_id, "resuming", "resumed",
+                )
             if correction:
                 lifecycle.apply_corrected_actionable_validation_result(
                     cycle_id, result, repo, repo
@@ -1023,6 +1097,10 @@ def submit_new_cycle(
                     attempt.validation_attempt_id,
                 ),
             )
+            if resume_id is not None:
+                pending_submissions.change_status(
+                    db, resume_id, account_id, actor_id, "resuming", "pending",
+                )
         # Only report compensation after its transaction has committed.
         disposition = (
             "The execution credit was restored."

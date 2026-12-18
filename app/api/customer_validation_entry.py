@@ -946,8 +946,39 @@ def account_validation_page(request: Request, customer_account_id: str | None = 
     if validation_cycle_id:
         from app.api.account_validation_cycles import result_page
         return result_page(request, customer_account_id, validation_cycle_id)
-    from app.services.account_cycle_validation import CycleStore
-    available_credits = CycleStore().available_credits(customer_account_id)
+    from app.services import account_cycle_validation as cycles, pending_submissions
+
+    # Read funding and pending metadata from the same snapshot.
+    pending = []
+    with CustomerValidationStore().connection() as db:
+        db.execute("BEGIN")
+        available_credits = cycles.account_credit_balance(db, customer_account_id).available
+        if available_credits > 0:
+            pending = pending_submissions.pending_offers(
+                db, account_id=customer_account_id, actor_id=context["user_account_id"],
+                policy=getattr(request.app.state, "pending_submission_policy", None),
+                key=getattr(request.app.state, "pending_submission_key", None),
+                now=cycles.now(),
+            )
+    offers = ""
+    if pending:
+        cards = []
+        for index, item in enumerate(pending):
+            reference = escape(item.submission_id, quote=True)
+            cards.append(
+                f'<li>Submission {reference} is eligible for resumption. '
+                f'<button type="button" data-testid="resume-pending-submission" '
+                f'data-pending-submission-id="{reference}" popovertarget="review-{index}">'
+                'Resume validation</button>'
+                f'<section popover id="review-{index}"><h3>Review pending submission</h3>'
+                f'<p>Submission {reference}</p><p>Retained until {escape(item.deadline)}.</p>'
+                '<p>Confirm to start validation using one credit.</p>'
+                f'<button type="button" data-confirm-resume="{reference}">Confirm validation</button>'
+                '<p role="status"></p>'
+                f'<button type="button" popovertarget="review-{index}" '
+                'popovertargetaction="hide">Close</button></section></li>'
+            )
+        offers = '<section><h2>Pending submissions</h2><ul>' + "".join(cards) + '</ul></section>'
     warning = _low_credit_warning(
         context, account, available_credits,
         getattr(request.app.state, "low_credit_threshold", None),
@@ -967,6 +998,7 @@ Customer account: {escape(account['label'])}</p>
 <p id="operating-mode" data-operating-mode="{escape(context['operating_mode'])}">
 {escape(context['operating_mode'].title())} mode</p>
 {warning}
+{offers}
 <button type="button" id="new-cycle-action" aria-controls="new-cycle-preparation" aria-expanded="false">
 New validation cycle</button>
 <section id="new-cycle-preparation" hidden><h2>Prepare a new validation cycle</h2>
@@ -978,6 +1010,31 @@ New validation cycle</button>
 <p><a href="/validation-cycles?{escape(query)}">View recorded validation cycles</a></p>
 <p><a href="/">Home</a></p>
 </main><script>
+for (const button of document.querySelectorAll('[data-confirm-resume]')) {{
+  button.addEventListener('click', async () => {{
+    const status = button.nextElementSibling;
+    const account = document.getElementById('selected-customer-account').dataset.customerAccountId;
+    button.disabled = true;
+    status.textContent = 'Validating the retained report.';
+    try {{
+      const url = '/pending-submissions/' + encodeURIComponent(button.dataset.confirmResume)
+        + '/resume?customer_account_id=' + encodeURIComponent(account);
+      const response = await fetch(url, {{
+        method: 'POST', headers: {{'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID()}},
+        body: JSON.stringify({{customer_account_id: account}})
+      }});
+      const result = await response.json();
+      if (!response.ok || !result.validation_cycle_id) {{
+        status.textContent = result.detail || 'Check cycle history before retrying.';
+        return;
+      }}
+      window.location.assign('/validation/?customer_account_id=' + encodeURIComponent(account)
+        + '&validation_cycle_id=' + encodeURIComponent(result.validation_cycle_id));
+    }} catch {{
+      status.textContent = 'Check cycle history before retrying.';
+    }}
+  }});
+}}
 document.getElementById('new-cycle-action').addEventListener('click', (event) => {{
   document.getElementById('new-cycle-preparation').hidden = false;
   event.currentTarget.setAttribute('aria-expanded', 'true');
