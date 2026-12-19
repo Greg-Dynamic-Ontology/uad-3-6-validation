@@ -14,6 +14,7 @@ provider. Browser state is checked through the server's customer status HTML.
 import json
 import os
 from pathlib import Path
+from contextlib import closing
 import sqlite3
 import subprocess
 import sys
@@ -104,7 +105,7 @@ def _restart(event_path):
 
 
 def _credits():
-    with sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True)) as db:
         return (
             db.execute("SELECT * FROM cv_credit_lots ORDER BY rowid").fetchall(),
             db.execute("SELECT * FROM cv_credit_history ORDER BY event_id").fetchall(),

@@ -3,6 +3,9 @@ from datetime import datetime, timezone
 from app.adapters.customer_validation_store import CustomerValidationStore
 from app.services import customer_invitations as onboarding
 import logging
+import httpx
+import asyncio
+import sqlite3
 import math
 import os
 import sys
@@ -34,6 +37,7 @@ from app.api.routes import router
 from app.core.config import settings
 from app.services.user_accounts import UserAccount, create_user_account
 from app.api import customer_validation_entry
+from app.adapters.stripe_checkout import configured_checkout
 from app.api.customer_validation_entry import router as customer_validation_entry_router
 from app.core.service_credentials import credentials_for, load_service_credentials
 
@@ -226,6 +230,9 @@ def _active_credentials(application: FastAPI):
             state._credentials = load_service_credentials(
                 provider_configured=customer_validation_entry._checkout_provider is not None,
             )
+            state._configured_checkout, state._checkout_error_setting = configured_checkout(
+                state._credentials
+            )
             state._credential_users = 0
         state._credential_users += 1
     try:
@@ -234,6 +241,7 @@ def _active_credentials(application: FastAPI):
         with _credential_lock:
             state._credential_users -= 1
             if not state._credential_users:
+                del state._configured_checkout, state._checkout_error_setting
                 del state._credentials
 
 
@@ -276,12 +284,47 @@ def _protect_shared_process() -> None:
         ) from error
 
 
+def _refresh_payout_arrangement(provider, destination):
+    """Keep confirmation evidence separate from purchases and payout events."""
+    log = logging.getLogger("uad.payments")
+    if provider is None:
+        log.warning("Payout verification unavailable. Check the configured payment provider.")
+        return
+    try:
+        arrangement = provider.payout_arrangement(destination)
+    except (ValueError, httpx.HTTPError):
+        # Provider response details may contain sensitive bank information.
+        arrangement = None
+    key = (provider.merchant_environment, provider.merchant_account_id)
+    try:
+        with CustomerValidationStore().connection() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS merchant_payout_arrangements (
+                environment TEXT NOT NULL, merchant TEXT NOT NULL, document TEXT NOT NULL,
+                PRIMARY KEY (environment, merchant))""")
+            if arrangement is None:
+                # Never present an earlier confirmation as current after a failed check.
+                db.execute("""UPDATE merchant_payout_arrangements
+                              SET document=json_set(document, '$.status', 'unconfirmed')
+                              WHERE environment=? AND merchant=?""", key)
+                log.warning("Payout destination unconfirmed. Check UAD_PAYMENT_PAYOUT_DESTINATION_ID.")
+                return
+            db.execute("""INSERT INTO merchant_payout_arrangements VALUES (?, ?, ?)
+                          ON CONFLICT(environment, merchant) DO UPDATE SET document=excluded.document""",
+                       (*key, json.dumps(arrangement)))
+    except (sqlite3.Error, OSError):
+        log.error("Unable to persist payout confirmation. Check the customer store.")
+
+
 @asynccontextmanager
 async def application_lifespan(application: FastAPI):
     shared = os.getenv("UAD_DEPLOYMENT_ENVIRONMENT", "local").strip().lower() in {"staging", "production"}
     _protect_shared_process()
     with _active_credentials(application) as credentials:
         verify_graphdb_availability(application.state.startup_configuration_file)
+        destination = os.getenv("UAD_PAYMENT_PAYOUT_DESTINATION_ID")
+        if destination:
+            await asyncio.to_thread(_refresh_payout_arrangement,
+                                    application.state._configured_checkout, destination)
         async with _existing_lifespan(application) as state:
             yield {**(state or {}), "service_credentials": credentials, "shared_deployment": shared}
 

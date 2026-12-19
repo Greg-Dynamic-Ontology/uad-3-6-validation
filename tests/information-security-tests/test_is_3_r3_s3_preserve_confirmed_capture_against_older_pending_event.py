@@ -35,6 +35,7 @@ boundary are substituted.
 """
 
 import json
+from contextlib import closing
 import sqlite3
 
 import pytest
@@ -80,7 +81,7 @@ def _notify(client, event):
 
 
 def _snapshot():
-    with sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True)) as db:
         tables = {row[0] for row in db.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
         return {
@@ -162,7 +163,7 @@ def test_is_3_r3_s3_preserve_confirmed_capture_against_older_pending_event(
         "or reversal, add or remove credit lots, add history, or open a case."
     )
     assert CycleStore().available_credits(ACCOUNT_ID) == 107
-    with sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True)) as db:
         issuances = db.execute(
             "SELECT merchant_environment, payment_id, purchase_id "
             "FROM payment_credit_issuances").fetchall()

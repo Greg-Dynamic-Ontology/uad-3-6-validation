@@ -36,6 +36,7 @@ exercises overlapping application requests, not multiple server processes.
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+from contextlib import closing
 import sqlite3
 from threading import Barrier
 
@@ -87,7 +88,7 @@ def _notify(client, event):
 
 
 def _snapshot():
-    with sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True)) as db:
         tables = {row[0] for row in db.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
         return {
@@ -181,7 +182,7 @@ def test_is_3_r3_s1_apply_duplicate_authenticated_capture_messages_once(
 
     # Then there remains exactly one issuance for that payment.
     after = _snapshot()
-    with sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True)) as db:
         issuances = db.execute(
             "SELECT merchant_environment, payment_id, purchase_id "
             "FROM payment_credit_issuances WHERE payment_id=?", (PAYMENT_ID,),

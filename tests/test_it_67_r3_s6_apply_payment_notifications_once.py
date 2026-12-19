@@ -13,6 +13,7 @@ not live provider cryptography or multiple server processes.
 """
 from concurrent.futures import ThreadPoolExecutor
 import json
+from contextlib import closing
 import sqlite3
 from threading import Barrier
 
@@ -62,7 +63,7 @@ def _notify(client, event):
 
 def _snapshot():
     # A separate read-only connection observes committed state.
-    with sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True)) as db:
         return {
             name: db.execute(f'SELECT * FROM "{name}" ORDER BY rowid').fetchall()
             for name in ("credit_purchases", "credit_purchase_quotes",

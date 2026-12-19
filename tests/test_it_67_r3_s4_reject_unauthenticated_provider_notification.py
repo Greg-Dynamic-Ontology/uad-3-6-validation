@@ -16,6 +16,7 @@ Only a temporary database is used. No live payments or sign-in are needed.
 
 import json
 import logging
+from contextlib import closing
 import sqlite3
 
 import pytest
@@ -62,7 +63,7 @@ class RejectingProvider:
 
 
 def _snapshot():
-    with sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True)) as db:
         return tuple(db.iterdump())
 
 

@@ -39,6 +39,7 @@ All data and credentials are temporary synthetic test values.
 import hashlib
 import hmac
 import json
+from contextlib import closing
 import sqlite3
 
 from app.adapters.customer_validation_store import CustomerValidationStore
@@ -100,7 +101,7 @@ class FreshnessCheckingProvider:
 
 def _dump():
     path = CustomerValidationStore().path.resolve()
-    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("BEGIN")
         return tuple(db.iterdump())
 
@@ -192,7 +193,7 @@ def test_is_3_r3_s2_reject_invalid_freshness_evidence_without_losing_recovery(
         "status": "paid", "purchase_id": purchase_id, "payment_id": PAYMENT_ID,
     }
     assert CycleStore().available_credits(ACCOUNT_ID) == 107
-    with sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True)) as db:
         issuances = db.execute(
             "SELECT merchant_environment, payment_id, purchase_id "
             "FROM payment_credit_issuances").fetchall()

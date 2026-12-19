@@ -38,6 +38,7 @@ boundary are substituted. No real payment or signature cryptography is used.
 from copy import deepcopy
 from datetime import datetime
 import json
+from contextlib import closing
 import sqlite3
 
 from app.adapters.customer_validation_store import CustomerValidationStore
@@ -79,7 +80,7 @@ class TwoCheckoutProvider:
 
 
 def _financial_snapshot():
-    with sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True)) as db:
         return {table: db.execute(f'SELECT * FROM "{table}" ORDER BY rowid').fetchall()
                 for table in ("credit_purchases", "credit_purchase_quotes",
                               "cv_credit_lots", "cv_credit_history",
@@ -211,7 +212,7 @@ def test_is_3_r2_s2_prevent_captured_payment_from_funding_different_purchases(
     assert receipt_a.status_code == 200
     assert f'data-testid="receipt-payment-id">{payment_id}<' in receipt_a.text
 
-    with sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True)) as db:
         issuances = db.execute(
             "SELECT merchant_environment, payment_id, purchase_id "
             "FROM payment_credit_issuances WHERE payment_id=?", (payment_id,),

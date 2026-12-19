@@ -8,6 +8,7 @@ TestClient requests represent the returned browser request; Playwright renders
 the server response. This is not a live provider redirect/navigation test.
 Only external identity/provider boundaries are substituted; data is temporary.
 """
+from contextlib import closing
 import sqlite3
 
 from playwright.sync_api import expect
@@ -52,7 +53,7 @@ class CheckoutOnlyProvider:
 
 
 def _financial_snapshot():
-    with sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True)) as db:
         return {
             table: db.execute(f'SELECT * FROM "{table}" ORDER BY rowid').fetchall()
             for table in ("credit_purchases", "credit_purchase_quotes",

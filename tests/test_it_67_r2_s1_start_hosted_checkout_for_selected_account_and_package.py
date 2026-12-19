@@ -18,6 +18,7 @@ requires a later integration test after selecting a payment provider.
 """
 
 import json
+from contextlib import closing
 import sqlite3
 from urllib.parse import urlsplit
 
@@ -36,7 +37,7 @@ MERCHANT_ACCOUNT_ID = "it67-r2s1-merchant"
 
 def _read_purchase(purchase_id):
     path = CustomerValidationStore().path
-    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2) as db:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
         exists = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='credit_purchases'"
         ).fetchone()
@@ -50,7 +51,7 @@ def _read_purchase(purchase_id):
 
 def _credits():
     path = CustomerValidationStore().path
-    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         return (
             db.execute("SELECT * FROM cv_credit_lots ORDER BY lot_id").fetchall(),
             db.execute("SELECT * FROM cv_credit_history ORDER BY event_id").fetchall(),

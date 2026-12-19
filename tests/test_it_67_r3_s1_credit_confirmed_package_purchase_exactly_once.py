@@ -17,6 +17,7 @@ renders the server's actual HTML; this does not test live hosted checkout,
 provider signature cryptography, email delivery, or browser navigation wiring.
 """
 import json
+from contextlib import closing
 import sqlite3
 from decimal import Decimal
 
@@ -53,7 +54,7 @@ class CaptureProvider:
 
 
 def _records():
-    with sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True)) as db:
         lots = db.execute("SELECT lot_id, account_id, payment_id, remaining FROM cv_credit_lots ORDER BY rowid").fetchall()
         history = db.execute("SELECT document FROM cv_credit_history ORDER BY event_id").fetchall()
     return lots, [json.loads(row[0]) for row in history]

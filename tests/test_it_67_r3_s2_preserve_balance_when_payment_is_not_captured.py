@@ -11,6 +11,7 @@ authorization and HTML are real. Playwright renders actual server HTML.
 This does not exercise live provider cryptography or hosted-browser navigation.
 """
 import json
+from contextlib import closing
 import sqlite3
 
 import pytest
@@ -50,7 +51,7 @@ class OutcomeProvider:
 
 
 def _credit_records():
-    with sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True)) as db:
         return (
             db.execute("SELECT * FROM cv_credit_lots ORDER BY rowid").fetchall(),
             db.execute("SELECT * FROM cv_credit_history ORDER BY event_id").fetchall(),

@@ -18,6 +18,7 @@ No actual payment, signature cryptography, or financial-review UI is tested.
 from copy import deepcopy
 from datetime import datetime
 import json
+from contextlib import closing
 import sqlite3
 
 import pytest
@@ -54,7 +55,7 @@ class VerifiedCaptureProvider:
 
 
 def _financial_snapshot():
-    with sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True)) as db:
         return {table: db.execute(f'SELECT * FROM "{table}" ORDER BY rowid').fetchall()
                 for table in ("credit_purchases", "credit_purchase_quotes",
                               "cv_credit_lots", "cv_credit_history")}
@@ -129,7 +130,7 @@ def test_it_67_r3_s5_hold_inconsistent_capture_for_reconciliation(
         "The inconsistent capture must not pay the purchase, rewrite its quote, "
         "or issue/change credits. Retain the discrepancy separately."
     )
-    with sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True)) as db:
         table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='payment_reconciliation_cases'").fetchone()
         assert table, "A log message alone does not retain a financial review case."
         rows = db.execute("SELECT document FROM payment_reconciliation_cases WHERE reconciliation_id=?",

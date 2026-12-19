@@ -1154,6 +1154,13 @@ def _credit_history_html(db, account_id, available):
         "validation_credit_consumed": ("Consumption", "validation_cycle_id"),
         "validation_credit_restored": ("Restoration", "validation_cycle_id"),
         "credit_adjustment": ("Adjustment", "adjustment_id"),
+        "refund_credits_held": ("Refund hold", "idempotency_key"),
+        "refund_completed": ("Refund", "refund_id"),
+        "refund_failed": ("Refund failed", "refund_id"),
+        "refund_hold_released": ("Refund hold released", "idempotency_key"),
+        "dispute_credits_held": ("Dispute hold", "dispute_id"),
+        "dispute_credits_released": ("Dispute hold released", "dispute_id"),
+        "dispute_credits_removed": ("Disputed credits removed", "dispute_id"),
     }
     rows = []
     seen = set()
@@ -1167,8 +1174,16 @@ def _credit_history_html(db, account_id, available):
         quantity = event.get("quantity")
         if type(quantity) is not int:
             continue
-        if kind == "validation_credit_consumed":
+        # Show changes in available credits. Settlement normally closes a hold
+        # whose deduction is already visible in the ledger.
+        if kind in ("validation_credit_consumed", "refund_credits_held", "dispute_credits_held"):
             quantity = -abs(quantity)
+        elif kind in ("refund_completed", "refund_failed"):
+            quantity = 0
+        elif kind == "dispute_credits_removed":
+            # A late failed refund has a matching release to offset, unlike
+            # units already deducted by the original dispute hold.
+            quantity = -abs(quantity) if event.get("refund_id") else 0
         origin = event.get(origin_key)
         if not origin and label == "Grant":
             origin = event.get("invitation_id")
@@ -1452,6 +1467,24 @@ def _payment_configuration(request: Request):
     )
 
 
+def _configuration_failure(request, operation, setting=None):
+    """Expose only a correlation ID and capability, never provider values."""
+    import logging
+
+    diagnostic_id = uuid4().hex
+    setting = setting or getattr(request.app.state, "_checkout_error_setting", None) or "UAD_PAYMENT_PROVIDER"
+    logging.getLogger("uad.payments").warning(
+        "Payment %s unavailable: check %s; diagnostic_id=%s",
+        operation, setting, diagnostic_id,
+        extra={"event_type": "payment_configuration_unavailable", "operation": operation,
+               "setting": setting, "diagnostic_id": diagnostic_id},
+    )
+    return JSONResponse({
+        "detail": f"Payment {operation} is unavailable due to provider configuration.",
+        "diagnostic_id": diagnostic_id,
+    }, status_code=503, headers={"Cache-Control": "no-store"})
+
+
 def _payment_unavailable(request: Request, provider, *, notification=False):
     import logging
 
@@ -1542,6 +1575,8 @@ def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
     if key is not None and (not key.strip() or len(key) > 255):
         raise HTTPException(400, "Idempotency-Key must contain 1 to 255 characters.")
     provider = _checkout_provider
+    if provider is None:
+        provider = getattr(request.app.state, "_configured_checkout", None)
     with CustomerValidationStore().connection() as db:
         _initialize_quotes(db)
         _initialize_purchases(db)
@@ -1573,7 +1608,7 @@ def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
                     "message": "The checkout outcome is not yet recorded. Reconciliation is required if the original request failed.",
                 })
         if provider is None:
-            raise HTTPException(503, "A checkout payment provider is not configured.")
+            return _configuration_failure(request, "checkout")
         merchant_account_id = getattr(provider, "merchant_account_id", None)
         if not isinstance(merchant_account_id, str) or not merchant_account_id.strip():
             raise HTTPException(503, "The payment provider merchant account is not configured.")
@@ -1696,6 +1731,14 @@ def _reject_payment_notification():
     }, status_code=401, headers={"Cache-Control": "no-store"})
 
 
+def _check_checkout_metadata(payment, purchase):
+    quote = purchase["accepted_quote"]
+    metadata = payment.pop("metadata")
+    if any(metadata.get(k) != str(quote[k])
+           for k in ("quote_id", "package_id", "quantity", "catalog_version")):
+        raise HTTPException(409, "Checkout terms do not match the recorded quote.")
+
+
 @router.post("/payment-notifications")
 async def receive_payment_notification(request: Request):
     """Authenticate the original bytes before any financial-state access.
@@ -1705,15 +1748,18 @@ async def receive_payment_notification(request: Request):
     Inconsistent captures are durably held for review. Matching captures are
     issued atomically and deduplicated by payment identity.
     """
-    signature = request.headers.get("Payment-Signature")
+    provider = _checkout_provider
+    if provider is None:
+        provider = getattr(request.app.state, "_configured_checkout", None)
+    if provider is None and request.headers.get("Stripe-Signature"):
+        return _configuration_failure(request, "notification verification")
+    signature = request.headers.get(getattr(provider, "notification_header", "Payment-Signature"))
     if not signature or not signature.strip():
         return _reject_payment_notification()
-    provider = _checkout_provider
     verifier = getattr(provider, "verify_notification", None)
     if not callable(verifier) or _payment_unavailable(request, provider, notification=True):
-        return JSONResponse({
-            "detail": "Payment notification verification is not configured.",
-        }, status_code=503, headers={"Cache-Control": "no-store"})
+        setting = SIGNING_SECRET if not credentials_for(request).get(SIGNING_SECRET, "").strip() else None
+        return _configuration_failure(request, "notification verification", setting)
     raw_body = await request.body()
     try:
         payment = verifier(raw_body=raw_body, signature=signature)
@@ -1727,14 +1773,87 @@ async def receive_payment_notification(request: Request):
             "detail": "Payment notification verification is temporarily unavailable.",
             "diagnostic_id": diagnostic_id,
         }, status_code=503, headers={"Cache-Control": "no-store"})
+    if provider is getattr(request.app.state, "_configured_checkout", None):
+        if payment.get("event_type") == "payout.unchanged":
+            return JSONResponse({"status": "ignored"}, headers={"Cache-Control": "no-store"})
+        if payment.get("event_type") in ("payout.reconciliation_completed", "payout.updated", "payout.failed"):
+            from starlette.concurrency import run_in_threadpool
+            from app.services.merchant_payouts import reconcile_payout
+
+            try:
+                status = await run_in_threadpool(
+                    reconcile_payout, CustomerValidationStore(), provider, payment
+                )
+            except ValueError:
+                raise HTTPException(409, "Payout evidence cannot be reconciled.") from None
+            except Exception as error:
+                diagnostic = _provider_failure("payout_reconciliation", error)
+                return JSONResponse({"status": "unavailable", "diagnostic_id": diagnostic},
+                                    status_code=503, headers={"Cache-Control": "no-store"})
+            return JSONResponse({"status": status}, headers={"Cache-Control": "no-store"})
+        # Stripe returns our purchase reference. Resolve ownership from the
+        # committed checkout, never from a customer-supplied account value.
+        with CustomerValidationStore().connection() as db:
+            _initialize_purchases(db)
+            row = db.execute(
+                "SELECT customer_account_id, document FROM credit_purchases WHERE purchase_id=?",
+                (payment["purchase_id"],),
+            ).fetchone()
+        if not row:
+            raise HTTPException(409, "Unknown checkout purchase.")
+        purchase = json.loads(row["document"])
+        _check_checkout_metadata(payment, purchase)
+        payment["customer_account_id"] = row["customer_account_id"]
+        return _reconcile_verified_capture(payment, stripe_verification="signed_capture_verification")
+    if isinstance(payment, dict) and payment.get("event_type") in ("dispute.opened", "dispute.resolved"):
+        from app.services.validation_credits import apply_verified_dispute
+
+        if any(payment.get(k) != getattr(provider, k, None)
+               for k in ("merchant_environment", "merchant_account_id")):
+            raise HTTPException(409, "Dispute merchant mismatch.")
+        try:
+            status = apply_verified_dispute(CustomerValidationStore(), payment)
+        except ValueError:
+            raise HTTPException(409, "Dispute evidence cannot be reconciled.") from None
+        return JSONResponse({"status": status}, headers={"Cache-Control": "no-store"})
+    if isinstance(payment, dict) and payment.get("event_type") == "refund.succeeded":
+        from app.services.validation_credits import complete_verified_refund
+
+        if any(payment.get(k) != getattr(provider, k, None)
+               for k in ("merchant_environment", "merchant_account_id")):
+            raise HTTPException(409, "Refund merchant mismatch.")
+        try:
+            complete_verified_refund(CustomerValidationStore(), payment)
+        except ValueError:
+            raise HTTPException(409, "Refund evidence cannot be reconciled.") from None
+        return JSONResponse({"status": "completed"}, headers={"Cache-Control": "no-store"})
     return _reconcile_verified_capture(payment)
+
+
+@router.get("/credit-refunds/{request_key}/confirmation")
+def refund_confirmation(request: Request, request_key: str, customer_account_id: str):
+    from app.services.validation_credits import read_refund
+
+    _billing_account(request, customer_account_id)
+    with CustomerValidationStore().connection() as db:
+        refund = read_refund(db, customer_account_id, request_key)
+    if not refund:
+        raise HTTPException(404, "Refund not found.")
+    if refund["status"] != "completed":
+        if refund["status"] == "failed":
+            raise HTTPException(409, "Refund failed and the credit hold was released.")
+        raise HTTPException(409, "Refund confirmation is pending.")
+    fields = ("status", "refund_id", "purchase_id", "quantity", "amount_cents",
+              "currency", "completed_at")
+    return JSONResponse({k: refund[k] for k in fields}, headers={"Cache-Control": "no-store"})
+
 
 def _unimplemented_verified_payment():
     return JSONResponse({
         "detail": "Verified payment notification processing is not implemented.",
     }, status_code=501, headers={"Cache-Control": "no-store"})
 
-def _reconcile_verified_capture(payment):
+def _reconcile_verified_capture(payment, *, settlement=None, stripe_verification=None):
     """Retain inconsistent verified financial facts without paying a purchase.
 
     The adapter returns normalized facts, not raw payloads or secrets.
@@ -1830,8 +1949,15 @@ def _reconcile_verified_capture(payment):
                     "actual": facts["payment_id"],
                 })
             elif issued is not None:
-                # Capture is terminal relative to pending; retries never write
-                # the purchase, lot or issuance history.
+                # Late fee evidence can enrich a paid purchase, never reissue its credits.
+                if settlement is not None:
+                    previous = purchase.get("merchant_settlement")
+                    if previous is None:
+                        purchase["merchant_settlement"] = settlement
+                        db.execute("UPDATE credit_purchases SET document=? WHERE purchase_id=?",
+                                   (json.dumps(purchase), purchase["purchase_id"]))
+                    elif previous != settlement:
+                        raise HTTPException(409, "Conflicting merchant settlement evidence.")
                 return JSONResponse({
                     "status": "paid", "purchase_id": purchase["purchase_id"],
                     "payment_id": facts["payment_id"],
@@ -1853,7 +1979,9 @@ def _reconcile_verified_capture(payment):
                     "actual": purchase["status"],
                 })
             else:
-                return _issue_captured_payment(db, purchase, facts)
+                if settlement is not None:
+                    purchase["merchant_settlement"] = settlement
+                return _issue_captured_payment(db, purchase, facts, stripe_verification=stripe_verification)
 
         existing = db.execute(
             "SELECT document FROM payment_reconciliation_cases WHERE fingerprint=?",
@@ -1906,7 +2034,7 @@ def _initialize_payment_issuances(db):
     )""")
 
 
-def _issue_captured_payment(db, purchase, facts):
+def _issue_captured_payment(db, purchase, facts, *, stripe_verification=None):
     """Claim payment, issue credits and confirm purchase in one transaction.
 
     The outer connection commits before returning the HTTP response. Any
@@ -1935,6 +2063,21 @@ def _issue_captured_payment(db, purchase, facts):
     purchase["status"] = "paid"
     purchase["payment_id"] = facts["payment_id"]
     purchase["confirmed_at"] = confirmed_at
+    # Only the configured adapter paths supply the verification method. Record
+    # the first successful issuance in the same transaction as its credit lot.
+    if stripe_verification and facts["merchant_environment"] == "sandbox":
+        purchase["readiness_evidence"] = {
+            "provider": "stripe",
+            "environment": "sandbox",
+            "checkout_id": facts["checkout_id"],
+            "payment_id": facts["payment_id"],
+            "event_id": facts["event_id"],
+            "recorded_at": confirmed_at,
+            "exercised_behaviors": ["hosted_checkout", stripe_verification, "credit_issuance"],
+            "production_capture_verified": False,
+            "bank_receipt_verified": False,
+            "production_ready": False,
+        }
     db.execute("UPDATE credit_purchases SET document=? WHERE purchase_id=?", (
         json.dumps(purchase), purchase["purchase_id"],
     ))
@@ -2087,8 +2230,13 @@ def reconcile_credit_purchase(
     checkout_id = purchase.get("checkout_id")
     if not checkout_id:
         raise HTTPException(409, "The purchase has no recorded checkout to reconcile.")
-    verifier = getattr(_checkout_provider, "verify_payment", None)
-    if not callable(verifier) or _payment_unavailable(request, _checkout_provider):
+    provider = _checkout_provider
+    if provider is None:
+        provider = getattr(request.app.state, "_configured_checkout", None)
+    if provider is None:
+        return _configuration_failure(request, "purchase verification")
+    verifier = getattr(provider, "verify_payment", None)
+    if not callable(verifier) or _payment_unavailable(request, provider):
         raise HTTPException(503, "Provider payment reconciliation is not configured.")
     try:
         payment = verifier(checkout_id=checkout_id)
@@ -2108,7 +2256,65 @@ def reconcile_credit_purchase(
     # Other mismatches are retained by the common financial-review processor.
     if not isinstance(payment, dict) or payment.get("checkout_id") != checkout_id:
         raise HTTPException(502, "Provider verification did not identify the requested checkout.")
+    if provider is getattr(request.app.state, "_configured_checkout", None):
+        if payment["status"] in ("pending", "canceled"):
+            return JSONResponse({"status": payment["status"]}, headers={"Cache-Control": "no-store"})
+        _check_checkout_metadata(payment, purchase)
+        payment["customer_account_id"] = purchase["customer_account_id"]
+        return _reconcile_verified_capture(
+            payment, settlement=payment.get("merchant_settlement"),
+            stripe_verification="checkout_lookup_verification",
+        )
     return _reconcile_verified_capture(payment)
+
+
+@router.post("/credit-refunds/{request_key}/reconcile")
+def reconcile_credit_refund(
+    request: Request, request_key: str, payload: PurchaseReconciliationRequest,
+):
+    """Look up a committed hold without issuing another refund."""
+    from app.services.validation_credits import reconcile_verified_refund, read_refund
+
+    account = payload.customer_account_id
+    _billing_account(request, account)
+    require_same_origin_payment_request(request)
+    store = CustomerValidationStore()
+    with store.connection() as db:
+        refund = read_refund(db, account, request_key)
+    if not refund:
+        raise HTTPException(404, "Refund not found.")
+    headers = {"Cache-Control": "no-store"}
+    if refund["status"] in ("completed", "failed"):
+        return JSONResponse({"status": refund["status"]}, headers=headers)
+    if refund["status"] != "held":
+        raise HTTPException(409, "Refund is not held for reconciliation.")
+
+    provider = _checkout_provider
+    verify = getattr(provider, "verify_refund", None)
+    if (not callable(verify) or _payment_unavailable(request, provider)
+            or refund.get("merchant_environment") != provider.merchant_environment
+            or refund.get("merchant_account_id") != provider.merchant_account_id):
+        return JSONResponse({"status": "unresolved"}, status_code=503, headers=headers)
+
+    # A lost dispatch response may leave us without a provider refund ID.
+    # Query by the original payment and key, outside the write transaction.
+    try:
+        facts = verify(payment_id=refund["payment_id"], idempotency_key=request_key)
+    except Exception as error:
+        diagnostic = _provider_failure("verify_refund", error, customer_account_id=account)
+        return JSONResponse({"status": "unresolved", "diagnostic_id": diagnostic},
+                            status_code=503, headers=headers)
+    if not isinstance(facts, dict) or facts.get("status") not in ("succeeded", "failed"):
+        return JSONResponse({"status": "unresolved"}, status_code=202, headers=headers)
+    # Prevent a lookup from settling a different valid hold.
+    if facts.get("customer_account_id") != account or facts.get("idempotency_key") != request_key:
+        raise HTTPException(502, "Provider returned a different refund request.")
+    try:
+        outcome = reconcile_verified_refund(store, facts)
+    except ValueError:
+        raise HTTPException(409, "Refund evidence cannot be reconciled.") from None
+    return JSONResponse({"status": outcome}, headers=headers,
+                        status_code=202 if outcome == "unresolved" else 200)
 
 # Short-lived, signed completion notice, not an authentication credential.
 # A process restart invalidates it; direct visits remain neutral.

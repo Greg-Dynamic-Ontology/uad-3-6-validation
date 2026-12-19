@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import json
 import logging
+from contextlib import closing
 import sqlite3
 
 import pytest
@@ -70,7 +71,7 @@ class AuthenticatingTestProvider:
 
 
 def _snapshot():
-    with sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(CustomerValidationStore().path.as_uri() + "?mode=ro", uri=True)) as db:
         return tuple(db.iterdump())
 
 

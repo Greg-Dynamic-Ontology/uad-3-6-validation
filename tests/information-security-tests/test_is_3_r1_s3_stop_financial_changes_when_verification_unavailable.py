@@ -10,6 +10,7 @@ All credentials below are synthetic. No live sign-in or payments are needed.
 
 import json
 import logging
+from contextlib import closing
 import sqlite3
 
 import pytest
@@ -75,14 +76,14 @@ class OutageProvider:
 
 def _snapshot():
     path = CustomerValidationStore().path.resolve()
-    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("BEGIN")
         return tuple(db.iterdump())
 
 
 def _credit_records():
     path = CustomerValidationStore().path.resolve()
-    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("BEGIN")
         return (
             tuple(db.execute("SELECT * FROM cv_credit_lots ORDER BY lot_id")),
