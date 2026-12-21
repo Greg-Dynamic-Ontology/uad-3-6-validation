@@ -1,5 +1,6 @@
 """Durable account cycles around the existing validation lifecycle workers."""
 
+from contextlib import closing
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -7,6 +8,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import sqlite3
 from threading import RLock
 from types import SimpleNamespace
 from uuid import uuid4
@@ -783,16 +785,7 @@ def _finish_validation(db, account_id, request_key, cycle_id, actor_id):
     else:
         lot_id = outcome["lot_id"]
         failure_reason = outcome["failure_reason"]
-        if not correction:
-            lifecycle.cancel_pending_cycle_for_validation_service_failure(
-                cycle_id,
-                submission_id,
-                "Production validation could not complete; "
-                "no actionable result was issued.",
-                now,
-                repo,
-                repo,
-            )
+        _fail_attempt(db, attempt, failure_reason, cancel_cycle=not correction)
         if lot_id is not None:
             db.execute(
                 "UPDATE cv_credit_lots SET remaining=remaining+1 WHERE lot_id=?",
@@ -812,22 +805,136 @@ def _finish_validation(db, account_id, request_key, cycle_id, actor_id):
                 actor_id=actor_id,
                 quantity=1,
             )
-        db.execute(
-            "UPDATE cv_attempts SET document=? WHERE attempt_id=?",
-            (
-                encoded({
-                    **attempt,
-                    "state": "failed",
-                    "failure_reason": failure_reason,
-                }),
-                attempt_id,
-            ),
-        )
         if resume_id is not None:
             pending_submissions.change_status(
                 db, resume_id, account_id, actor_id, "resuming", "pending",
             )
     db.execute("DELETE FROM cv_pending_outcomes WHERE attempt_id=?", (attempt_id,))
+
+
+def _fail_attempt(db, attempt, reason, *, cancel_cycle):
+    """Close the execution without deciding whether any credit is refundable."""
+    if cancel_cycle:
+        cycle_id = attempt["validation_cycle_id"]
+        repo = Repository(db, cycle_id)
+        lifecycle.cancel_pending_cycle_for_validation_service_failure(
+            cycle_id, attempt["validation_submission_id"],
+            "Production validation could not complete; no actionable result was issued.",
+            now, repo, repo,
+        )
+    db.execute(
+        "UPDATE cv_attempts SET document=? WHERE attempt_id=?",
+        (encoded({**attempt, "state": "failed", "failure_reason": reason}),
+         attempt["validation_attempt_id"]),
+    )
+
+
+def list_unresolved_attempts(*, store, account_id, started_before, operator_id, authorize):
+    """List overdue running attempts for review. Age alone never establishes abandonment."""
+    if (not isinstance(operator_id, str) or not operator_id.strip()
+            or not isinstance(account_id, str) or not account_id.strip()
+            or not callable(authorize) or authorize(operator_id, account_id) is not True):
+        raise PermissionError("Validation attempt review is not authorized")
+    if not isinstance(started_before, datetime) or started_before.utcoffset() is None:
+        raise ValueError("Review cutoff must be a timezone-aware datetime")
+
+    with closing(sqlite3.connect(store.path.as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute("""
+            SELECT a.attempt_id, a.cycle_id, json_extract(a.document, '$.started_at') AS started_at
+            FROM cv_attempts a
+            JOIN account_validation_cycles c ON c.validation_cycle_id=a.cycle_id
+            WHERE c.customer_account_id=? AND json_extract(a.document, '$.state')='running'
+            ORDER BY started_at, a.attempt_id
+        """, (account_id,))
+        return [
+            {"attempt_id": attempt_id, "cycle_id": cycle_id, "started_at": started_at,
+             "status": "unresolved"}
+            for attempt_id, cycle_id, started_at in rows
+            if datetime.fromisoformat(started_at) < started_before
+        ]
+
+
+def recover_abandoned_attempt(*, store, account_id, attempt_id, confirm_abandoned):
+    """Resolve a stopped worker, restoring a credit only for a paid initial attempt."""
+    # Worker liveness checks must not hold SQLite's write lock.
+    if not callable(confirm_abandoned) or confirm_abandoned(attempt_id) is not True:
+        return "unresolved"
+
+    with store.connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        # A completed initial validation makes later attempts covered, including
+        # corrections on the same cycle and new cycles after a passing result.
+        covered = db.execute("""
+            SELECT a.document, c.state
+            FROM cv_attempts a
+            JOIN account_validation_cycles c ON c.validation_cycle_id=a.cycle_id
+            JOIN cv_entitled_cycles x ON x.cycle_id=a.cycle_id
+            JOIN cv_validation_entitlements e ON e.entitlement_id=x.entitlement_id
+            WHERE a.attempt_id=? AND c.customer_account_id=? AND e.account_id=?
+              AND e.reversed_at IS NULL AND e.policy_id='IT-87'
+              AND json_extract(a.document, '$.state')='running'
+              AND EXISTS (SELECT 1 FROM cv_results WHERE cycle_id=e.initial_cycle_id)
+              AND NOT EXISTS (SELECT 1 FROM cv_results r WHERE r.cycle_id=a.cycle_id
+                              AND json_extract(r.document, '$.validation_attempt_id')=a.attempt_id)
+              AND NOT EXISTS (SELECT 1 FROM cv_pending_outcomes WHERE attempt_id=a.attempt_id)
+        """, (attempt_id, account_id, account_id)).fetchone()
+        if covered:
+            attempt = json.loads(covered[0])
+            _fail_attempt(db, attempt, "Validation worker stopped before producing a result.",
+                          cancel_cycle=covered[1] == "pending")
+            return "failed"
+
+        row = db.execute("""
+            SELECT a.cycle_id, a.document, r.request_key, r.request_digest, e.credit_lot_id
+            FROM cv_attempts a
+            JOIN cv_requests r ON r.cycle_id=a.cycle_id
+            JOIN cv_validation_entitlements e
+              ON e.initial_cycle_id=a.cycle_id AND e.account_id=r.account_id
+            JOIN cv_credit_lots l ON l.lot_id=e.credit_lot_id AND l.account_id=e.account_id
+            WHERE a.attempt_id=? AND r.account_id=? AND e.reversed_at IS NULL
+              AND NOT EXISTS (SELECT 1 FROM cv_results WHERE cycle_id=a.cycle_id)
+              AND NOT EXISTS (SELECT 1 FROM cv_pending_outcomes WHERE attempt_id=a.attempt_id)
+        """, (attempt_id, account_id)).fetchone()
+        if row is None:
+            return "unchanged"
+        cycle_id, document, request_key, digest, lot_id = row
+        attempt = json.loads(document)
+        if attempt["state"] != "running":
+            return "unchanged"
+
+        # The original debit, not the recovery worker, supplies the attribution.
+        history = db.execute("""
+            SELECT document FROM cv_credit_history
+            WHERE json_extract(document, '$.customer_account_id')=?
+              AND json_extract(document, '$.validation_cycle_id')=?
+              AND json_extract(document, '$.event_type') IN
+                  ('validation_credit_consumed', 'validation_credit_restored')
+        """, (account_id, cycle_id)).fetchall()
+        if len(history) != 1:
+            return "unresolved"
+        debit = json.loads(history[0][0])
+        if (debit["event_type"] != "validation_credit_consumed"
+                or debit["validation_credit_lot_id"] != lot_id or debit["quantity"] != 1):
+            return "unresolved"
+        actor_id = debit["actor_id"]
+        resume_id = None
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='cv_pending_submissions'").fetchone():
+            for (candidate,) in db.execute("""
+                SELECT pending_submission_id FROM cv_pending_submissions
+                WHERE customer_account_id=? AND actor_id=? AND status='resuming'
+            """, (account_id, actor_id)):
+                if sha256(encoded(["resume", account_id, actor_id, candidate]).encode()).hexdigest() == digest:
+                    resume_id = candidate
+                    break
+
+        outcome = dict(actor_id=actor_id, submission_id=attempt["validation_submission_id"],
+                       resume_id=resume_id, roster_membership_id=debit.get("roster_membership_id"),
+                       correction=False, lot_id=lot_id,
+                       failure_reason="Validation worker stopped before producing a result.")
+        db.execute("INSERT INTO cv_pending_outcomes(account_id,request_key,attempt_id,document) VALUES (?,?,?,?)",
+                   (account_id, request_key, attempt_id, encoded(outcome)))
+        _finish_validation(db, account_id, request_key, cycle_id, actor_id)
+        return "restored"
 
 
 def submit_new_cycle(
