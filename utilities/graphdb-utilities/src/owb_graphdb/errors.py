@@ -16,6 +16,10 @@ class GraphDBConnectionError(GraphDBError):
     """The GraphDB server cannot be reached or a request times out."""
 
 
+class RepositoryReadinessTimeout(GraphDBConnectionError):
+    """The newly provisioned repository did not become readable in time."""
+
+
 class GraphDBHTTPError(GraphDBError):
     """GraphDB returned an unsuccessful HTTP response."""
 

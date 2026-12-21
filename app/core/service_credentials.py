@@ -44,7 +44,9 @@ _EMPTY = ServiceCredentials(MappingProxyType({}))
 
 def load_service_credentials(*, provider_configured: bool) -> ServiceCredentials:
     values = {}
-    for name in WORKOS_SETTINGS + PAYMENT_SETTINGS:
+    for name in WORKOS_SETTINGS + PAYMENT_SETTINGS + (
+        "UAD_PAYMENT_PROVIDER", "UAD_PAYMENT_SUCCESS_URL", "UAD_PAYMENT_CANCEL_URL",
+    ):
         # Consume secrets before diagnostics, dependency checks or child processes.
         # Keep identifiers available to the rest of the hosting environment.
         if name in SECRET_SETTINGS:

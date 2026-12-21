@@ -72,7 +72,7 @@ def probe(missing):
     workos = Mock(side_effect=AssertionError("WorkOS must not be initialized"))
     main.WorkOSClient = workos
     # A reachable adapter alone cannot authorize using a missing setting.
-    provider = Mock()
+    provider = Mock(notification_header="Payment-Signature")
     provider.merchant_environment = "sandbox"
     provider.merchant_account_id = "merchant_is8_probe"
     provider.create_checkout.side_effect = RuntimeError("unexpected checkout")

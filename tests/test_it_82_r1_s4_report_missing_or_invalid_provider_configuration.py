@@ -29,7 +29,7 @@ def sandbox(configured_sandbox, request, monkeypatch):
 
 @pytest.mark.parametrize("sandbox,operation", [
     pytest.param(("UAD_PAYMENT_SUCCESS_URL", None), "checkout", id="missing-return-url"),
-    pytest.param(("UAD_PAYMENT_PROVIDER_API_KEY", "sk_live_SyntheticMismatchOnly"),
+    pytest.param(("UAD_PAYMENT_PROVIDER_API_KEY", "sk_live_dummyMismatch"),
                  "checkout", id="wrong-environment-key"),
     pytest.param(("UAD_PAYMENT_NOTIFICATION_SIGNING_SECRET", None),
                  "verification", id="missing-signing-secret"),
@@ -74,7 +74,7 @@ def test_report_missing_or_invalid_provider_configuration(
             assert db.execute("SELECT COUNT(*) FROM credit_purchases").fetchone()[0] == 0
     records = [r for phase in ("setup", "call") for r in caplog.get_records(phase)]
     logged = "\n".join(r.getMessage() + repr(vars(r)) for r in records)
-    for sensitive in (TEST_KEY, "sk_live_SyntheticMismatchOnly", "whsec_IT82Synthetic",
+    for sensitive in (TEST_KEY, "sk_live_dummyMismatch", "whsec_IT82Synthetic",
                       "private-notification-82", "private-signature-82"):
         assert sensitive not in response.text + logged
     assert response.status_code == 503

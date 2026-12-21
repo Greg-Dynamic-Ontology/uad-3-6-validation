@@ -240,7 +240,6 @@ def test_gdb_1_r2_s1_install_supplied_shape_set(tmp_path):
     client = GraphDBClient(
         server_url=server_url,
         headers=headers,
-        timeout_seconds=30,
     )
 
     # Given an existing SHACL-enabled repository without shapes.
@@ -260,7 +259,6 @@ def test_gdb_1_r2_s1_install_supplied_shape_set(tmp_path):
     reader = GraphDBClient(
         server_url=server_url,
         headers=headers,
-        timeout_seconds=30,
     )
     installed = retrieve_shape_set(
         client=reader,

@@ -125,7 +125,7 @@ def check_requests():
     manager = workos.return_value.user_management
     manager.get_authorization_url.return_value = "https://login.example.test/"
     manager.load_sealed_session.return_value.authenticate.return_value.authenticated = False
-    provider = Mock(merchant_environment="sandbox", merchant_account_id="dummy-merchant")
+    provider = Mock(notification_header="Payment-Signature", merchant_environment="sandbox", merchant_account_id="dummy-merchant")
     provider.verify_notification.side_effect = ValueError("invalid test signature")
     entry._checkout_provider = provider
 

@@ -13,9 +13,9 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 set "UAD_DEPLOYMENT_ENVIRONMENT=test"
-set "WORKOS_API_KEY=sk_test_it80_synthetic"
+set "WORKOS_API_KEY=sk_test_dummy_workos"
 set "WORKOS_CLIENT_ID=client_test_it80"
-set "WORKOS_COOKIE_PASSWORD=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+set "WORKOS_COOKIE_PASSWORD=dummy-cookie-password-for-local-tests-only"
 set "WORKOS_REDIRECT_URI=https://testserver/auth/callback"
 
 rem Execute the Python section below in the project virtual environment.

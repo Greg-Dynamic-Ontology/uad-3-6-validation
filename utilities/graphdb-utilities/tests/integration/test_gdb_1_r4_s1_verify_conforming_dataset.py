@@ -90,8 +90,8 @@ def test_gdb_1_r4_s1_verify_conforming_dataset(tmp_path):
     authorization = os.environ.get("GRAPHDB_AUTHORIZATION")
     if authorization:
         headers["Authorization"] = authorization
-    client = GraphDBClient(server_url=server_url, headers=headers, timeout_seconds=30)
-    observer = GraphDBClient(server_url=server_url, headers=headers, timeout_seconds=30)
+    client = GraphDBClient(server_url=server_url, headers=headers)
+    observer = GraphDBClient(server_url=server_url, headers=headers)
     repository_id = PREFIX + uuid4().hex
 
     config_graph = Graph().parse(FIXTURES / "repository-config.ttl", format="turtle")

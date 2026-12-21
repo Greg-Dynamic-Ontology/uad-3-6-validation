@@ -31,7 +31,7 @@ IDENTITY_ID = "it67-r1-s1-external-identity"
 
 
 MERCHANT_ACCOUNT_ID = "acct_IT82Synthetic"
-TEST_KEY = "sk_test_IT82SyntheticOnly"
+TEST_KEY = "sk_test_dummyIT82"
 SESSION = "cs_test_IT82Synthetic"
 DESTINATION = "https://checkout.stripe.com/c/pay/" + SESSION
 

@@ -61,7 +61,7 @@ def customer_test_repository_url(tmp_path):
     server_url = os.environ.get("GRAPHDB_TEST_SERVER_URL", "http://localhost:7200").rstrip("/")
     prefix = "uad-customer-test-it64-"
     repository_id = prefix + uuid4().hex
-    client = GraphDBClient(server_url=server_url, timeout_seconds=30)
+    client = GraphDBClient(server_url=server_url)
     template = (
         PROJECT_ROOT / "utilities/graphdb-utilities/tests/fixtures/repository-config.ttl"
     )

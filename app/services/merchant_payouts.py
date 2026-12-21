@@ -1,6 +1,12 @@
 """Reconcile merchant deposits without mutating customer entitlements."""
 import json
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
+
+from rdflib import Literal, RDF
+
+from app.services.validation_credits import _FIN, _financial_resource
 
 
 def _arrangement(db, scope, payout):
@@ -114,6 +120,67 @@ def reconcile_payout(store, provider, payout):
                       ON CONFLICT(environment, merchant, payout_id)
                       DO UPDATE SET document=excluded.document""", (*key, json.dumps(evidence)))
         return evidence["reconciliation_status"]
+
+
+def project_reconciled_payout(*, store, graph, merchant_environment, merchant_account_id, payout_id):
+    """Project committed settlement evidence without contacting the provider."""
+    scope = (merchant_environment, merchant_account_id)
+    key = (*scope, payout_id)
+    with closing(sqlite3.connect(store.path.as_uri() + "?mode=ro", uri=True)) as db:
+        row = db.execute("""
+            SELECT document FROM merchant_payouts
+            WHERE environment=? AND merchant=? AND payout_id=?
+        """, key).fetchone()
+    if row is None:
+        raise ValueError("No committed payout for this merchant")
+    evidence = json.loads(row[0])
+    if ((evidence.get("merchant_environment"), evidence.get("merchant_account_id"),
+         evidence.get("payout_id")) != key
+            or evidence.get("payout_status") != "paid"
+            or evidence.get("reconciliation_status") != "reconciled"
+            or evidence.get("difference_cents") != 0
+            or evidence.get("unmatched_transaction_ids")):
+        raise ValueError("Payout lacks matching reconciled evidence")
+
+    purchases = evidence.get("purchase_ids")
+    event_id = evidence.get("event_id")
+    currency = evidence.get("currency")
+    if not isinstance(purchases, list) or any(
+        not isinstance(value, str) or not value.strip()
+        for value in (*key, event_id, currency, *purchases)
+    ):
+        raise ValueError("Invalid payout identifiers or currency")
+    amounts = {
+        _FIN.grossCents: evidence.get("gross_cents"),
+        _FIN.feeCents: evidence.get("fee_cents"),
+        _FIN.refundCents: evidence.get("refund_cents"),
+        _FIN.adjustmentCents: evidence.get("adjustment_cents"),
+        _FIN.netCents: evidence.get("net_cents"),
+    }
+    paid = evidence.get("payout_cents")
+    if (any(type(value) is not int for value in (paid, *amounts.values()))
+            or paid != amounts[_FIN.netCents]
+            or paid != amounts[_FIN.grossCents] - amounts[_FIN.feeCents]
+                       - amounts[_FIN.refundCents] + amounts[_FIN.adjustmentCents]):
+        raise ValueError("Inconsistent payout totals")
+
+    deposit = _financial_resource("payout", *key)
+    proof = _financial_resource("reconciliation", *key, event_id)
+    graph.add((deposit, RDF.type, _FIN.MerchantPayout))
+    graph.add((deposit, _FIN.payoutId, Literal(payout_id)))
+    graph.add((deposit, _FIN.currency, Literal(currency)))
+    graph.add((deposit, _FIN.amountCents, Literal(paid)))
+    graph.add((deposit, _FIN.reconciliation, proof))
+    graph.add((proof, RDF.type, _FIN.PayoutReconciliation))
+    graph.add((proof, _FIN.providerEventId, Literal(event_id)))
+    for predicate, cents in amounts.items():
+        graph.add((proof, predicate, Literal(cents)))
+    # Purchases contribute to the aggregate through the reconciliation only.
+    for purchase_id in purchases:
+        purchase = _financial_resource("purchase", *scope, purchase_id)
+        graph.add((proof, _FIN.purchase, purchase))
+        graph.add((purchase, RDF.type, _FIN.CreditPurchase))
+        graph.add((purchase, _FIN.purchaseId, Literal(purchase_id)))
 
 
 def _verification_credit(db, tables, purchase):

@@ -119,7 +119,7 @@ def setup_repository(
             shapes_version=shapes_version,
             data_graph_iris=tuple(data_graph_iris),
         )
-        client = GraphDBClient(server_url=server_url, headers=headers, timeout_seconds=30)
+        client = GraphDBClient(server_url=server_url, headers=headers)
 
         step = "provisioning"
         setup_result = _setup_repository(client=client, configuration=configuration)

@@ -79,7 +79,7 @@ def probe(version, mutation):
 
     # The current provider interface exposes merchant binding and key
     # availability. It does not pass raw secrets to individual operations.
-    provider = Mock()
+    provider = Mock(notification_header="Payment-Signature")
     provider.merchant_account_id = expected["UAD_PAYMENT_MERCHANT_ACCOUNT_ID"]
     provider.merchant_environment = "sandbox"
     provider.allowed_checkout_origins = ("https://payments.example.test",)

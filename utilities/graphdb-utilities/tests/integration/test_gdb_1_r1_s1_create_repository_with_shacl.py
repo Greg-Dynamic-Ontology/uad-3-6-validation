@@ -225,7 +225,6 @@ def test_gdb_1_r1_s1_create_repository_with_shacl(
     client = GraphDBClient(
         server_url=server_url,
         headers=headers,
-        timeout_seconds=30,
     )
 
     provision_repository(

@@ -94,8 +94,8 @@ def test_gdb_1_r4_s2_verify_rejection_of_nonconforming_dataset(tmp_path, monkeyp
     authorization = os.environ.get("GRAPHDB_AUTHORIZATION")
     if authorization:
         headers["Authorization"] = authorization
-    client = GraphDBClient(server_url=server_url, headers=headers, timeout_seconds=30)
-    observer = GraphDBClient(server_url=server_url, headers=headers, timeout_seconds=30)
+    client = GraphDBClient(server_url=server_url, headers=headers)
+    observer = GraphDBClient(server_url=server_url, headers=headers)
     repository_id = PREFIX + uuid4().hex
     config_graph = Graph().parse(FIXTURES / "repository-config.ttl", format="turtle")
     roots = list(config_graph.subjects(RDF.type, REP.Repository))
@@ -190,7 +190,7 @@ def test_gdb_1_r4_s2_verify_rejection_of_nonconforming_dataset(tmp_path, monkeyp
         with monkeypatch.context() as transport:
             transport.setattr("owb_graphdb.client.urlopen", recording_urlopen)
             result = verify(
-                client=ObservedClient(server_url=server_url, headers=headers, timeout_seconds=30),
+                client=ObservedClient(server_url=server_url, headers=headers),
                 configuration=configuration,
                 dataset=dataset,
                 verification_graph_iri=VERIFICATION_GRAPH,

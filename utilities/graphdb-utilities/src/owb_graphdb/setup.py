@@ -2,7 +2,7 @@
 
 from owb_graphdb.client import GraphDBClient
 from owb_graphdb.configuration import RepositoryConfiguration
-from owb_graphdb.errors import GraphDBError
+from owb_graphdb.errors import GraphDBError, RepositoryReadinessTimeout
 from owb_graphdb.provisioning import (
     RepositorySetupResult,
     provision_repository,
@@ -32,6 +32,15 @@ def setup_repository(
         install_shape_set(
             client=client,
             configuration=configuration,
+        )
+    except RepositoryReadinessTimeout as error:
+        return RepositorySetupResult(
+            success=False,
+            ready=False,
+            message=(
+                f"Repository '{repository_id}' was created. {error} "
+                "Shape installation was not attempted. Repository preserved for inspection."
+            ),
         )
     except GraphDBError:
         return RepositorySetupResult(

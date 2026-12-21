@@ -76,13 +76,14 @@ def _read_graph(
     client: GraphDBClient,
     configuration: RepositoryConfiguration,
     graph_iri: URIRef,
+    wait_for_startup: bool = False,
 ) -> Graph:
     query = urlencode({"context": f"<{graph_iri}>"})
-    content = client.request(
-        method="GET",
-        path=f"{_statements_path(configuration)}?{query}",
-        accept="text/turtle",
-    )
+    path = f"{_statements_path(configuration)}?{query}"
+    if wait_for_startup:
+        content = client.read_when_ready(path=path, accept="text/turtle")
+    else:
+        content = client.request(method="GET", path=path, accept="text/turtle")
     graph = Graph()
     if content.strip():
         graph.parse(data=content, format="turtle")
@@ -182,6 +183,7 @@ def install_shape_set(
             client=client,
             configuration=configuration,
             graph_iri=graph_iri,
+            wait_for_startup=graph_iri == SHAPES_GRAPH,
         )
         if existing:
             raise RepositoryVerificationError(

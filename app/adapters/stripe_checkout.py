@@ -2,7 +2,7 @@
 import hashlib
 import hmac
 import json
-import os
+
 import re
 from contextlib import contextmanager
 import time
@@ -14,8 +14,8 @@ import httpx
 from app.core.service_credentials import MERCHANT_SETTING, PAYMENT_ENVIRONMENT_SETTING, PAYMENT_KEY, SIGNING_SECRET
 
 
-def _return_url(setting):
-    value = os.getenv(setting, "")
+def _return_url(credentials, setting):
+    value = credentials.get(setting, "")
     try:
         url = urlsplit(value)
         if (url.scheme == "https" and url.hostname and url.username is None
@@ -29,7 +29,7 @@ def _return_url(setting):
 
 def configured_checkout(credentials):
     """Return the startup adapter or the name of the first invalid setting."""
-    if os.getenv("UAD_PAYMENT_PROVIDER") != "stripe":
+    if credentials.get("UAD_PAYMENT_PROVIDER") != "stripe":
         return None, "UAD_PAYMENT_PROVIDER"
     if credentials.get(PAYMENT_ENVIRONMENT_SETTING) != "sandbox":
         return None, PAYMENT_ENVIRONMENT_SETTING
@@ -37,10 +37,10 @@ def configured_checkout(credentials):
         return None, PAYMENT_KEY
     if not re.fullmatch(r"acct_[a-zA-Z0-9_]+", credentials.get(MERCHANT_SETTING, "")):
         return None, MERCHANT_SETTING
-    success = _return_url("UAD_PAYMENT_SUCCESS_URL")
+    success = _return_url(credentials, "UAD_PAYMENT_SUCCESS_URL")
     if not success:
         return None, "UAD_PAYMENT_SUCCESS_URL"
-    cancel = _return_url("UAD_PAYMENT_CANCEL_URL")
+    cancel = _return_url(credentials, "UAD_PAYMENT_CANCEL_URL")
     if not cancel:
         return None, "UAD_PAYMENT_CANCEL_URL"
     return StripeSandboxCheckout(credentials, success, cancel), None

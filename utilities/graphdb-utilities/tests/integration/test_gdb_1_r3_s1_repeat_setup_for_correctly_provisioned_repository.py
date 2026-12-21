@@ -129,7 +129,6 @@ def test_gdb_1_r3_s1_repeat_setup_for_correctly_provisioned_repository(
     client = GraphDBClient(
         server_url=server_url,
         headers=headers,
-        timeout_seconds=30,
     )
 
     # Reserved test repositories only; owb-gdb-dev and MISMO are untouched.
@@ -210,7 +209,6 @@ def test_gdb_1_r3_s1_repeat_setup_for_correctly_provisioned_repository(
     repeat_client = RecordingClient(
         server_url=server_url,
         headers=headers,
-        timeout_seconds=30,
     )
     result = setup_repository(
         client=repeat_client,

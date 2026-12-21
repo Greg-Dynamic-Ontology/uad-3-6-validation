@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Iterable, Mapping, Protocol
+from urllib.parse import quote
+from uuid import uuid4
+
+from rdflib import Graph, Literal, Namespace, RDF, URIRef
 
 from app.services.account_authorization import (
     AuthorizationResult,
@@ -615,3 +621,646 @@ def _record_overlap(db, refund, dispute, timestamp):
         "dispute_id": dispute["dispute_id"],
         "resolution_event_id": dispute["resolution_event_id"],
     }),))
+
+
+def _financial_resource(kind, *parts):
+    path = "/".join(quote(str(value), safe="") for value in parts)
+    return URIRef(f"https://dynamicontology.com/uad36/financial/{kind}/{path}")
+
+_FIN = Namespace("https://dynamicontology.com/uad36/financial#")
+
+
+def _projection_db(store, db=None):
+    """Reuse the reconciliation snapshot when projecting multiple events."""
+    if db is not None:
+        return nullcontext(db)
+    return closing(sqlite3.connect(store.path.as_uri() + "?mode=ro", uri=True))
+
+
+def project_purchased_credit_issuance(*, store, event_id: int, graph, _db=None):
+    """Project one committed SQLite event into an authorized caller's RDF graph."""
+    if type(event_id) is not int or event_id <= 0:
+        raise ValueError("Expected a positive ledger event ID")
+    # Use a single read-only snapshot. The normal store connection also initializes tables.
+    with _projection_db(store, _db) as db:
+        row = db.execute("""
+            SELECT h.document, p.document, p.customer_account_id
+            FROM cv_credit_history h
+            JOIN payment_credit_issuances i
+              ON i.purchase_id=json_extract(h.document,'$.purchase_id')
+             AND i.payment_id=json_extract(h.document,'$.payment_id')
+             AND i.merchant_environment=json_extract(h.document,'$.merchant_environment')
+             AND i.lot_id=json_extract(h.document,'$.lot_id')
+            JOIN credit_purchases p ON p.purchase_id=i.purchase_id
+            JOIN cv_credit_lots l ON l.lot_id=i.lot_id AND l.payment_id=i.payment_id
+             AND l.account_id=p.customer_account_id
+            WHERE h.event_id=? AND json_extract(h.document,'$.kind')='purchased_credits_issued'
+              AND json_extract(h.document,'$.customer_account_id')=p.customer_account_id
+        """, (event_id,)).fetchone()
+    if row is None:
+        raise ValueError("No matching committed purchased-credit issuance")
+    event, order, account_id = json.loads(row[0]), json.loads(row[1]), row[2]
+    terms = order.get("accepted_quote") or {}
+    links = ("purchase_id", "payment_id", "merchant_environment", "customer_account_id")
+    identifiers = [event[k] for k in links] + [
+        event["lot_id"], order.get("merchant_account_id"), order.get("quote_id")]
+    if (any(not isinstance(v, str) or not v.strip() for v in identifiers)
+            or order.get("status") != "paid" or any(order.get(k) != event[k] for k in links)
+            or terms.get("status") != "accepted" or terms.get("quote_id") != order["quote_id"]
+            or terms.get("customer_account_id") != account_id
+            or not terms.get("catalog_version") or terms["catalog_version"] != event.get("catalog_version")
+            or type(event.get("quantity")) is not int or event["quantity"] <= 0
+            or type(terms.get("quantity")) is not int or terms["quantity"] != event["quantity"]
+            or type(terms.get("price_cents")) is not int or terms["price_cents"] <= 0
+            or terms.get("currency") != "USD"):
+        raise ValueError("Inconsistent issuance or accepted purchase terms")
+
+    fin = _FIN
+    scope = (order["merchant_environment"], order["merchant_account_id"])
+    issuance = _financial_resource("issuance", *scope, order["purchase_id"], event_id)
+    purchase = _financial_resource("purchase", *scope, order["purchase_id"])
+    account = _financial_resource("account", account_id)
+    payment = _financial_resource("payment", *scope, order["payment_id"])
+    accepted = _financial_resource("quote", account_id, order["quote_id"])
+    # Explicit predicates only. Never serialize a purchase or provider document wholesale.
+    for triple in (
+        (issuance, RDF.type, fin.PurchasedCreditIssuance),
+        (issuance, fin.ledgerEventId, Literal(event_id)),
+        (issuance, fin.creditQuantity, Literal(event["quantity"])),
+        (issuance, fin.lotId, Literal(event["lot_id"])),
+        (issuance, fin.purchase, purchase),
+        (purchase, RDF.type, fin.CreditPurchase),
+        (purchase, fin.purchaseId, Literal(order["purchase_id"])),
+        (purchase, fin.account, account),
+        (purchase, fin.payment, payment),
+        (purchase, fin.acceptedQuote, accepted),
+        (account, RDF.type, fin.CustomerAccount),
+        (account, fin.accountId, Literal(account_id)),
+        (accepted, RDF.type, fin.AcceptedQuote),
+        (accepted, fin.quoteId, Literal(order["quote_id"])),
+        (accepted, fin.catalogVersion, Literal(terms["catalog_version"])),
+        (payment, RDF.type, fin.ProviderPayment),
+        (payment, fin.paymentId, Literal(order["payment_id"])),
+        (payment, fin.merchantEnvironment, Literal(scope[0])),
+        (payment, fin.merchantAccountId, Literal(scope[1])),
+        (payment, fin.amountCents, Literal(terms["price_cents"])),
+        (payment, fin.currency, Literal(terms["currency"])),
+    ):
+        graph.add(triple)
+
+
+def project_complimentary_grant(*, store, event_id: int, graph, _db=None):
+    """Derive grant provenance from one committed onboarding event, independent of balance."""
+    if type(event_id) is not int or event_id <= 0:
+        raise ValueError("Expected a positive ledger event ID")
+    # The legacy payment_id on a signup lot holds its onboarding reference.
+    with _projection_db(store, _db) as db:
+        if not db.in_transaction:
+            db.execute("BEGIN")
+        source = db.execute(
+            "SELECT json_extract(document,'$.source') FROM cv_credit_history WHERE event_id=?",
+            (event_id,),
+        ).fetchone()
+        invitation = source is not None and source[0] == "invitation"
+        if invitation:
+            row = db.execute("""
+                SELECT a.lot_id, a.customer_account_id, a.granted_credits, NULL, l.payment_id
+                FROM cv_credit_history h
+                JOIN customer_invitation_activations a
+                  ON a.invitation_id=json_extract(h.document,'$.invitation_id')
+                 AND a.customer_account_id=json_extract(h.document,'$.customer_account_id')
+                 AND a.lot_id=json_extract(h.document,'$.lot_id')
+                 AND a.granted_credits=json_extract(h.document,'$.quantity')
+                JOIN customer_invitations i ON i.invitation_id=a.invitation_id
+                 AND i.status='activated' AND i.offered_credits=a.granted_credits
+                JOIN cv_credit_lots l ON l.lot_id=a.lot_id AND l.account_id=a.customer_account_id
+                 AND l.payment_id=('invitation:' || a.invitation_id)
+                WHERE h.event_id=? AND json_extract(h.document,'$.kind')='introductory_credits_granted'
+                  AND json_type(h.document,'$.quantity')='integer' AND a.granted_credits>0
+            """, (event_id,)).fetchone()
+        else:
+            row = db.execute("""
+                SELECT g.lot_id, g.customer_account_id, g.granted_credits, a.offer_version,
+                       json_extract(h.document,'$.onboarding_event')
+                FROM cv_credit_history h
+                JOIN customer_signup_grants g
+                  ON g.lot_id=json_extract(h.document,'$.lot_id')
+                 AND g.customer_account_id=json_extract(h.document,'$.customer_account_id')
+                 AND g.granted_credits=json_extract(h.document,'$.quantity')
+                JOIN appraiser_license_grants a ON a.lot_id=g.lot_id
+                 AND a.offer_version=json_extract(h.document,'$.offer_version')
+                 AND a.license_number=json_extract(h.document,'$.license_number')
+                 AND a.issuing_state=json_extract(h.document,'$.issuing_state')
+                JOIN cv_credit_lots l ON l.lot_id=g.lot_id AND l.account_id=g.customer_account_id
+                 AND l.payment_id=('signup:' || g.user_account_id)
+                 AND l.payment_id=json_extract(h.document,'$.onboarding_event')
+                WHERE h.event_id=? AND json_extract(h.document,'$.kind')='introductory_credits_granted'
+                  AND json_extract(h.document,'$.source')='signup'
+                  AND json_type(h.document,'$.quantity')='integer'
+                  AND g.granted_credits>0
+            """, (event_id,)).fetchone()
+    if row is None:
+        raise ValueError("No matching committed complimentary grant")
+    lot_id, account_id, quantity, version, onboarding_id = row
+    if any(not isinstance(v, str) or not v.strip() for v in (lot_id, account_id, onboarding_id)):
+        raise ValueError("Missing complimentary grant identifiers")
+    if not invitation and (not isinstance(version, str) or not version.strip()):
+        raise ValueError("Missing complimentary grant identifiers")
+
+    fin = _FIN
+    grant = _financial_resource("grant", lot_id, event_id)
+    account = _financial_resource("account", account_id)
+    onboarding = _financial_resource("onboarding", onboarding_id)
+    for triple in (
+        (grant, RDF.type, fin.ComplimentaryGrant),
+        (grant, fin.ledgerEventId, Literal(event_id)),
+        (grant, fin.lotId, Literal(lot_id)),
+        (grant, fin.creditQuantity, Literal(quantity)),
+        (grant, fin.account, account),
+        (grant, fin.onboardingEvent, onboarding),
+        (account, RDF.type, fin.CustomerAccount),
+        (account, fin.accountId, Literal(account_id)),
+        (onboarding, RDF.type, fin.OnboardingEvent),
+        (onboarding, fin.onboardingEventId, Literal(onboarding_id)),
+    ):
+        graph.add(triple)
+    if invitation:
+        graph.add((onboarding, RDF.type, fin.InvitationActivation))
+    else:
+        offer = _financial_resource("offer", version)
+        graph.add((grant, fin.offer, offer))
+        graph.add((offer, RDF.type, fin.IntroductoryOffer))
+        graph.add((offer, fin.offerVersion, Literal(version)))
+
+
+# Operation field, available-credit multiplier, and predecessor kind.
+_CHANGE_RULES = {
+    "validation_credit_consumed": ("validation_cycle_id", -1, None),
+    "validation_credit_restored": ("validation_cycle_id", 1, "validation_credit_consumed"),
+    "credit_adjustment": ("adjustment_id", 1, None),
+    "refund_credits_held": ("idempotency_key", -1, None),
+    "refund_completed": ("idempotency_key", 0, "refund_credits_held"),
+    "refund_failed": ("idempotency_key", 0, "refund_credits_held"),
+    "refund_hold_released": ("idempotency_key", 1, "refund_credits_held"),
+    "dispute_credits_held": ("dispute_id", -1, None),
+    "dispute_credits_released": ("dispute_id", 1, "dispute_credits_held"),
+    "dispute_credits_removed": ("dispute_id", 0, "dispute_credits_held"),
+}
+
+
+def _change_origin(db, prior, event, lot_id, account_id):
+    origins = [(key, row) for key, row in prior.items()
+               if row.get("kind") in ("purchased_credits_issued", "introductory_credits_granted")]
+    if len(origins) != 1:
+        raise ValueError("Missing or ambiguous credit origin")
+    key, issued = origins[0]
+    if event.get("issuance_event_id", key) != key:
+        raise ValueError("Credit origin does not match the ledger")
+    if issued["kind"] == "introductory_credits_granted":
+        return _financial_resource("grant", lot_id, key)
+    purchase = issued["purchase_id"]
+    row = db.execute("""
+        SELECT json_extract(document, '$.merchant_account_id')
+        FROM credit_purchases WHERE purchase_id=? AND customer_account_id=?
+    """, (purchase, account_id)).fetchone()
+    if not row or not row[0] or any(
+        event.get(field, issued[field]) != issued[field]
+        for field in ("purchase_id", "payment_id", "merchant_environment")
+    ) or event.get("merchant_account_id", row[0]) != row[0]:
+        raise ValueError("Credit change does not match the originating purchase")
+    return _financial_resource("issuance", issued["merchant_environment"], row[0], purchase, key)
+
+
+def project_credit_change(*, store, event_id: int, graph, _db=None):
+    """Append one committed change, using only the history of its own account and lot."""
+    if type(event_id) is not int or event_id <= 0:
+        raise ValueError("Expected a positive ledger event ID")
+    with _projection_db(store, _db) as db:
+        if not db.in_transaction:
+            db.execute("BEGIN")
+        row = db.execute("""
+            SELECT h.document, l.account_id, l.lot_id FROM cv_credit_history h
+            JOIN cv_credit_lots l ON l.account_id=json_extract(h.document,'$.customer_account_id')
+             AND l.lot_id=coalesce(json_extract(h.document,'$.lot_id'),
+                                   json_extract(h.document,'$.validation_credit_lot_id'))
+            WHERE h.event_id=?
+        """, (event_id,)).fetchone()
+        if not row:
+            raise ValueError("No matching committed credit change")
+        document, account_id, lot_id = row
+        event = json.loads(document)
+        kind = event.get("kind") or event.get("event_type")
+        if kind not in _CHANGE_RULES:
+            raise ValueError("Unsupported credit change")
+        field, factor, predecessor = _CHANGE_RULES[kind]
+        operation = event.get(field)
+        quantity = event.get("quantity")
+        if not isinstance(operation, str) or not operation.strip() or type(quantity) is not int:
+            raise ValueError("Missing credit operation or invalid quantity")
+        if quantity < 0 and kind != "credit_adjustment":
+            raise ValueError("Invalid credit change quantity")
+        prior = {key: json.loads(doc) for key, doc in db.execute("""
+            SELECT event_id, document FROM cv_credit_history
+            WHERE event_id < ? AND json_extract(document,'$.customer_account_id')=?
+              AND coalesce(json_extract(document,'$.lot_id'),
+                           json_extract(document,'$.validation_credit_lot_id'))=?
+        """, (event_id, account_id, lot_id))}
+        origin = _change_origin(db, prior, event, lot_id, account_id)
+
+    # A late refund release after reversal is removed separately from the original hold.
+    if kind == "dispute_credits_removed" and event.get("refund_id"):
+        factor = -1
+    originals = set()
+    if predecessor:
+        originals = {key for key, old in prior.items()
+                     if (old.get("kind") or old.get("event_type")) == predecessor
+                     and old.get(field) == operation}
+        if not originals:
+            raise ValueError("Missing original operation")
+    if "corrects_event_id" in event:
+        key = event["corrects_event_id"]
+        if (type(key) is not int or key not in prior or (originals and key not in originals)
+                or (prior[key].get("kind") or prior[key].get("event_type")) not in _CHANGE_RULES):
+            raise ValueError("Invalid correction reference")
+        originals = {key}
+
+    node = _financial_resource("change", account_id, lot_id, event_id)
+    for predicate, value in (
+        (RDF.type, _FIN.CreditChange),
+        (_FIN.ledgerEventId, Literal(event_id)),
+        (_FIN.account, _financial_resource("account", account_id)),
+        (_FIN.creditOrigin, origin),
+        (_FIN.operationId, Literal(operation)),
+        (_FIN.changeKind, Literal(kind)),
+        (_FIN.creditQuantity, Literal(quantity)),
+        (_FIN.availableDelta, Literal(quantity * factor)),
+    ):
+        graph.add((node, predicate, value))
+    for key in originals:
+        graph.add((node, _FIN.originalEvent, _financial_resource("change", account_id, lot_id, key)))
+
+
+def _credit_projector(kind):
+    if kind == "purchased_credits_issued":
+        return project_purchased_credit_issuance
+    if kind == "introductory_credits_granted":
+        return project_complimentary_grant
+    if kind in _CHANGE_RULES:
+        return project_credit_change
+    return None
+
+
+def sync_credit_provenance(*, store, event_id: int, graph):
+    """Replay one committed credit event into the caller's RDF graph.
+
+    Stable resource identities and RDF set semantics make repeated additions
+    idempotent. Always derive the triples from SQLite, even after a restart.
+    """
+    if type(event_id) is not int or event_id <= 0:
+        raise ValueError("Expected a positive ledger event ID")
+    with closing(sqlite3.connect(store.path.as_uri() + "?mode=ro", uri=True)) as db:
+        row = db.execute(
+            "SELECT document FROM cv_credit_history WHERE event_id=?", (event_id,)
+        ).fetchone()
+    if row is None:
+        raise ValueError("No committed credit event")
+    event = json.loads(row[0])
+    kind = event.get("kind") or event.get("event_type")
+    project = _credit_projector(kind)
+    if project is None:
+        raise ValueError("Unsupported credit provenance event")
+    # Validate SQLite evidence before attempting any destination I/O.
+    expected = Graph()
+    project(store=store, event_id=event_id, graph=expected)
+    result = {
+        "event_id": event_id,
+        "financial_committed": True,
+        "provenance_status": "pending",
+    }
+    try:
+        for triple in expected:
+            if triple not in graph:
+                graph.add(triple)
+        # A destination may accept writes without making all of them visible.
+        if expected and all(triple in graph for triple in expected):
+            # Membership alone cannot rule out a second quantity on the same event.
+            for node, quantity in expected.subject_objects(_FIN.creditQuantity):
+                observed = set(graph.objects(node, _FIN.creditQuantity))
+                if observed - {quantity}:
+                    result["provenance_status"] = "conflicting"
+                    return result
+                if not observed:
+                    return result
+            result["provenance_status"] = "synchronized"
+    except (ConnectionError, TimeoutError):
+        # A partial write is safe to replay using the original event identity.
+        return result
+    return result
+
+
+def _require_provenance_operator(operator_id, customer_account_id, authorize):
+    if (not isinstance(operator_id, str) or not operator_id.strip()
+            or not isinstance(customer_account_id, str) or not customer_account_id.strip()
+            or not callable(authorize) or authorize(operator_id, customer_account_id) is not True):
+        raise PermissionError("Credit provenance operation is not authorized")
+
+
+def recover_credit_provenance(*, store, graph, customer_account_id, operator_id, authorize):
+    """Recover supported credit events for one account using a trusted authorization check.
+
+    Progress covers the events present at the start of this pass. Recheck the
+    actual graph on every pass, since a prior write may have stopped mid-event.
+    """
+    _require_provenance_operator(operator_id, customer_account_id, authorize)
+
+    with closing(sqlite3.connect(store.path.as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute("""
+            SELECT event_id, json_extract(document, '$.kind'), json_extract(document, '$.event_type')
+            FROM cv_credit_history
+            WHERE json_extract(document, '$.customer_account_id') = ?
+            ORDER BY event_id
+        """, (customer_account_id,))
+        event_ids = [key for key, kind, event_type in rows
+                     if _credit_projector(kind or event_type) is not None]
+
+    synchronized = 0
+    for event_id in event_ids:
+        result = sync_credit_provenance(store=store, graph=graph, event_id=event_id)
+        if result["provenance_status"] == "synchronized":
+            synchronized += 1
+    return {
+        "total": len(event_ids),
+        "synchronized": synchronized,
+        "pending": len(event_ids) - synchronized,
+    }
+
+
+def reconcile_credit_provenance(*, store, graph, customer_account_id):
+    """Compare an authorized account's ledger snapshot with RDF, without repairs."""
+    _, report = _reconciled_graph(store, graph, customer_account_id)
+    return report
+
+
+def _account_provenance_nodes(graph, customer_account_id):
+    """Follow direct account links and purchased issuances through their purchases."""
+    account = _financial_resource("account", customer_account_id)
+    candidates = set(graph.subjects(_FIN.account, account))
+    for purchase in tuple(candidates):
+        if (purchase, RDF.type, _FIN.CreditPurchase) in graph:
+            candidates.update(graph.subjects(_FIN.purchase, purchase))
+    return candidates
+
+
+def _reconciled_graph(store, graph, customer_account_id, _db=None):
+    from app.services.account_cycle_validation import account_credit_balance, now
+
+    expected = Graph()
+    events = {}
+    blocked = set()
+    as_of = now()
+    with _projection_db(store, _db) as db:
+        if not db.in_transaction:
+            db.execute("BEGIN")
+        available = account_credit_balance(db, customer_account_id).available
+        rows = db.execute("""
+            SELECT event_id, document FROM cv_credit_history
+            WHERE json_extract(document, '$.customer_account_id')=? ORDER BY event_id
+        """, (customer_account_id,))
+        for key, document in rows:
+            event = json.loads(document)
+            kind = event.get("kind") or event.get("event_type")
+            lot = event.get("lot_id") or event.get("validation_credit_lot_id")
+            if kind in {"credit_lot_held", "credit_lot_expired", "credit_lot_removed"}:
+                blocked.add(lot)
+            if (kind == "introductory_credits_granted" and event.get("expires_at")
+                    and as_of >= datetime.fromisoformat(event["expires_at"])):
+                blocked.add(lot)
+            project = _credit_projector(kind)
+            if project is None:
+                continue
+            project(store=store, event_id=key, graph=expected, _db=db)
+            subject, = expected.subjects(_FIN.ledgerEventId, Literal(key))
+            effect = _FIN.availableDelta if kind in _CHANGE_RULES else _FIN.creditQuantity
+            events[key] = (subject, effect, lot)
+
+    # Use the same account boundary in both directions. Keep canonical subjects
+    # from SQLite in scope even when their RDF account links are damaged.
+    candidates = _account_provenance_nodes(graph, customer_account_id)
+    candidates.update(subject for subject, _, _ in events.values())
+    issues = []
+    rdf_available = 0
+    for key, (subject, effect, lot) in events.items():
+        # The corrected link can be visible before the final audit marker.
+        # Follow only this account's ledger subjects and keep audit details private.
+        if any((audit, RDF.type, _FIN.ProvenanceCorrection) not in graph
+               for audit in graph.subjects(_FIN.correctedEvent, subject)):
+            issues.append({"kind": "incomplete_correction", "event_id": key})
+        matches = candidates.intersection(graph.subjects(_FIN.ledgerEventId, Literal(key)))
+        if not matches:
+            issues.append({"kind": "missing", "event_id": key})
+            continue
+        if len(matches) > 1:
+            issues.append({"kind": "duplicate", "event_id": key})
+        # Count a canonical event only once, even if a second subject claims its ID.
+        purchase = expected.value(subject, _FIN.purchase)
+        if (subject in matches and purchase is not None
+                and set(graph.objects(subject, _FIN.purchase)) != {purchase}):
+            # Report the relationship without disclosing the substituted resource.
+            issues.append({"kind": "conflicting", "event_id": key, "field": "purchase"})
+        elif subject not in matches or any(
+            set(graph.objects(subject, predicate)) != set(expected.objects(subject, predicate))
+            for predicate in expected.predicates(subject)
+        ):
+            issues.append({"kind": "conflicting", "event_id": key})
+        # Follow only the purchase established by SQLite, never a substituted RDF link.
+        if purchase is not None and (subject, _FIN.purchase, purchase) in graph:
+            ids = set(graph.objects(purchase, _FIN.purchaseId))
+            if ids != set(expected.objects(purchase, _FIN.purchaseId)):
+                issue = {"kind": "conflicting" if ids else "missing",
+                         "event_id": key, "field": "purchase_id"}
+                if len(ids) > 1:
+                    issue["reason"] = "ambiguous"
+                issues.append(issue)
+        if subject in matches and lot not in blocked:
+            values = list(graph.objects(subject, effect))
+            if len(values) == 1 and isinstance(values[0], Literal) and type(values[0].value) is int:
+                rdf_available += values[0].value
+
+    # Purchases and other account-linked resources need no ledger event ID.
+    event_types = (_FIN.PurchasedCreditIssuance, _FIN.ComplimentaryGrant, _FIN.CreditChange)
+    for node in sorted(candidates, key=str):
+        identities = list(graph.objects(node, _FIN.ledgerEventId))
+        if not identities and any((node, RDF.type, kind) in graph for kind in event_types):
+            issues.append({"kind": "missing_ledger_event_id", "subject": str(node)})
+        for identity in identities:
+            if not isinstance(identity, Literal) or type(identity.value) is not int:
+                issues.append({"kind": "unmatched", "subject": str(node)})
+            elif identity.value not in events:
+                issues.append({"kind": "unmatched", "event_id": identity.value})
+
+    if rdf_available != available:
+        issues.append({"kind": "balance_mismatch"})
+    return expected, {"ledger_available": available, "rdf_available": rdf_available, "discrepancies": issues}
+
+
+def correct_credit_provenance(*, store, graph, customer_account_id, operator_id,
+                              authorize, discrepancy, predicate):
+    """Repair a credit-origin link in the caller's graph using committed evidence."""
+    _require_provenance_operator(operator_id, customer_account_id, authorize)
+    event_id = discrepancy.get("event_id")
+    kind = discrepancy.get("kind")
+    if (predicate != _FIN.creditOrigin or kind not in ("conflicting", "incomplete_correction")
+            or type(event_id) is not int or event_id <= 0):
+        raise ValueError("Expected a conflicting credit-origin relationship")
+
+    # Never accept the replacement value or subject from the caller.
+    expected = Graph()
+    with _projection_db(store) as db:
+        db.execute("BEGIN")
+        if not db.execute("""
+            SELECT 1 FROM cv_credit_history WHERE event_id=?
+            AND json_extract(document, '$.customer_account_id')=?
+        """, (event_id, customer_account_id)).fetchone():
+            raise ValueError("No matching account event")
+        project_credit_change(store=store, event_id=event_id, graph=expected, _db=db)
+
+    subject, origin = next(expected.subject_objects(_FIN.creditOrigin))
+    identity = Literal(event_id)
+    candidates = _account_provenance_nodes(graph, customer_account_id)
+    if (candidates.intersection(graph.subjects(_FIN.ledgerEventId, identity)) != {subject}
+            or set(graph.objects(subject, _FIN.ledgerEventId)) != {identity}
+            or set(graph.objects(subject, _FIN.account)) != set(expected.objects(subject, _FIN.account))):
+        raise ValueError("Missing or ambiguous credit event identity")
+    previous = set(graph.objects(subject, predicate))
+    audits = set(graph.subjects(_FIN.correctedEvent, subject))
+    pending = {node for node in audits if (node, RDF.type, _FIN.ProvenanceCorrection) not in graph}
+    replay = not pending and previous == {origin}
+    if replay or pending or kind == "incomplete_correction":
+        # A lost acknowledgement leaves no audit ID with the caller. Never guess
+        # between multiple completed corrections for the same operator and link.
+        matches = pending
+        if replay:
+            matches = {node for node in audits
+                       if (node, _FIN.operatorId, Literal(operator_id)) in graph
+                       and (node, _FIN.correctedPredicate, predicate) in graph
+                       and (node, _FIN.correctedValue, origin) in graph}
+        if len(matches) != 1:
+            raise ValueError("Missing or ambiguous matching correction")
+        audit, = matches
+        prefix = str(_financial_resource("correction", customer_account_id, event_id)) + "/"
+        if not isinstance(audit, URIRef) or not str(audit).startswith(prefix):
+            raise ValueError("Correction outside the account event")
+
+        def single(field):
+            values = set(graph.objects(audit, field))
+            if len(values) != 1:
+                raise ValueError("Missing or ambiguous correction evidence")
+            return next(iter(values))
+
+        actor = single(_FIN.operatorId)
+        timestamp = single(_FIN.correctedAt)
+        recorded = set(graph.objects(audit, _FIN.previousValue))
+        if (single(_FIN.correctedEvent) != subject
+                or single(_FIN.correctedPredicate) != predicate
+                or single(_FIN.correctedValue) != origin
+                or not isinstance(actor, Literal) or not str(actor).strip()
+                or not isinstance(timestamp, Literal) or not isinstance(timestamp.value, datetime)
+                or single(_FIN.discrepancyKind) != Literal("incorrect" if recorded else "missing")
+                or not previous.issubset(recorded | {origin})):
+            raise ValueError("Correction evidence does not match the ledger or current link")
+        if replay:
+            return audit
+        # Resume the original audit without changing its attribution.
+    else:
+        audit = _financial_resource("correction", customer_account_id, event_id, uuid4())
+        evidence = [
+            (_FIN.correctedEvent, subject),
+            (_FIN.operatorId, Literal(operator_id)),
+            (_FIN.correctedAt, Literal(datetime.now(timezone.utc))),
+            (_FIN.correctedPredicate, predicate),
+            (_FIN.discrepancyKind, Literal("incorrect" if previous else "missing")),
+            (_FIN.correctedValue, origin),
+        ]
+        evidence.extend((_FIN.previousValue, value) for value in previous)
+        # Preserve the old evidence before removing any link. Mark completion last.
+        for field, value in evidence:
+            graph.add((audit, field, value))
+        if not all((audit, field, value) in graph for field, value in evidence):
+            raise RuntimeError("Correction evidence could not be verified")
+    graph.add((subject, predicate, origin))
+    if (subject, predicate, origin) not in graph:
+        raise RuntimeError("Authoritative credit origin could not be verified")
+    for value in previous - {origin}:
+        graph.remove((subject, predicate, value))
+    if set(graph.objects(subject, predicate)) != {origin}:
+        raise RuntimeError("Credit origin correction could not be verified")
+    graph.add((audit, RDF.type, _FIN.ProvenanceCorrection))
+    if (audit, RDF.type, _FIN.ProvenanceCorrection) not in graph:
+        raise RuntimeError("Correction completion could not be verified")
+    return audit
+
+
+def inspect_credit_provenance(*, store, graph, customer_account_id, user_id):
+    '''Return a read-only financial view for a caller-authenticated user ID.'''
+    with _projection_db(store) as db:
+        db.execute("BEGIN")
+        roles = db.execute('''
+            SELECT m.role FROM entry_memberships m
+            JOIN entry_accounts a USING (customer_account_id)
+            JOIN entry_users u USING (user_account_id)
+            WHERE m.customer_account_id=? AND m.user_account_id=?
+              AND a.active=1 AND m.active=1 AND u.phone_verified=1
+        ''', (customer_account_id, user_id))
+        activity = CustomerAccountActivity.VIEW_CREDIT_BALANCES_AND_LEDGER_ACTIVITY
+        for (role,) in roles:
+            membership = CustomerAccountMembership(
+                human_user_id=user_id, customer_account_id=customer_account_id,
+                role=CustomerAccountRole(role), active=True,
+            )
+            decision = authorize_customer_activity(membership, customer_account_id, activity)
+            if decision.result is AuthorizationResult.ALLOWED:
+                break
+        else:
+            raise PermissionError("Financial history access denied")
+
+        expected, report = _reconciled_graph(store, graph, customer_account_id, db)
+        # A ledger review can remain open even when the graph is current.
+        reviews = db.execute("""
+            SELECT event_id FROM cv_credit_history
+            WHERE json_extract(document, '$.customer_account_id')=?
+              AND json_extract(document, '$.kind')='reconciliation_required'
+              AND json_extract(document, '$.status')='unresolved'
+            ORDER BY event_id
+        """, (customer_account_id,))
+        report["unresolved_reviews"] = [key for (key,) in reviews]
+
+    # Follow only links reconstructed from this account's ledger. The supplied
+    # graph can be incomplete or contain unrelated accounts and private data.
+    rows = []
+    for node, key in expected.subject_objects(_FIN.ledgerEventId):
+        quantity = expected.value(node, _FIN.creditQuantity).toPython()
+        row = {"event_id": key.toPython(), "quantity": quantity}
+        if (node, RDF.type, _FIN.PurchasedCreditIssuance) in expected:
+            purchase = expected.value(node, _FIN.purchase)
+            row.update(kind="purchased_credits_issued", available_delta=quantity,
+                       purchase_id=str(expected.value(purchase, _FIN.purchaseId)))
+        elif (node, RDF.type, _FIN.ComplimentaryGrant) in expected:
+            offer = expected.value(node, _FIN.offer)
+            row.update(kind="introductory_credits_granted", available_delta=quantity)
+            if offer is not None:
+                row["offer_version"] = str(expected.value(offer, _FIN.offerVersion))
+            else:
+                row["source"] = "invitation"
+        else:
+            origin = expected.value(node, _FIN.creditOrigin)
+            row.update(kind=str(expected.value(node, _FIN.changeKind)),
+                       origin_event_id=expected.value(origin, _FIN.ledgerEventId).toPython(),
+                       operation_id=str(expected.value(node, _FIN.operationId)),
+                       available_delta=expected.value(node, _FIN.availableDelta).toPython())
+        rows.append(row)
+
+    if not report["discrepancies"] and any(triple not in graph for triple in expected):
+        report["discrepancies"].append({"kind": "missing_related_evidence"})
+    complete = not report["discrepancies"]
+    return {**report, "freshness": "current" if complete else "incomplete",
+            "events": sorted(rows, key=lambda row: row["event_id"])}

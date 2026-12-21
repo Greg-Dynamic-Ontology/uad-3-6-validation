@@ -83,7 +83,7 @@ def test_is_2_r1_s3_prevent_cross_account_transaction_access(
     cycles = CycleStore()
     cycles.initialize()
 
-    provider = Mock(name="payment_provider")
+    provider = Mock(notification_header="Payment-Signature", name="payment_provider")
     provider.merchant_environment = "sandbox"
     provider.merchant_account_id = MERCHANT_ACCOUNT_ID
     provider.create_checkout.return_value = {

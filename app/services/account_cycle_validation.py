@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 from xml.etree import ElementTree as ET
 
+from app.models.validation import ValidationRun
 from app.services import pending_submissions
 from app.services.validation import NAMESPACE
 
@@ -372,6 +373,10 @@ class CycleStore:
                     SELECT initial_cycle_id AS cycle_id, entitlement_id
                     FROM cv_validation_entitlements
                     UNION ALL SELECT cycle_id, entitlement_id FROM cv_successor_cycles;
+                CREATE TABLE IF NOT EXISTS cv_pending_outcomes (
+                    account_id TEXT NOT NULL, request_key TEXT NOT NULL,
+                    attempt_id TEXT NOT NULL UNIQUE REFERENCES cv_attempts(attempt_id),
+                    document TEXT NOT NULL, PRIMARY KEY(account_id, request_key));
                 CREATE TABLE IF NOT EXISTS cv_credit_history (
                     event_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     document TEXT NOT NULL);
@@ -695,6 +700,136 @@ class UndeliveredValidation(RuntimeError):
     """An operational failure whose credit disposition has committed."""
 
 
+def _finish_validation(db, account_id, request_key, cycle_id, actor_id):
+    """Finish only an explicitly recorded outcome, under the caller's write lock."""
+    pending = db.execute(
+        "SELECT attempt_id, document FROM cv_pending_outcomes WHERE account_id=? AND request_key=?",
+        (account_id, request_key),
+    ).fetchone()
+    if pending is None:
+        return
+    attempt_id, payload = pending
+    outcome = json.loads(payload)
+    if outcome["actor_id"] != actor_id:
+        raise PermissionError("Validation outcome belongs to another actor")
+    repo = Repository(db, cycle_id)
+    attempt = repo.get_active_for_cycle(cycle_id)
+    if not attempt or attempt["validation_attempt_id"] != attempt_id:
+        raise ValueError("Pending outcome does not match the active attempt")
+    submission_id = outcome["submission_id"]
+    resume_id = outcome["resume_id"]
+    roster_membership_id = outcome["roster_membership_id"]
+    correction = outcome["correction"]
+    if "run" in outcome:
+        run = ValidationRun.model_validate(outcome["run"])
+        actual_coverage = outcome["coverage"]
+        result = lifecycle.produce_actionable_validation_result(
+            submission_id,
+            SimpleNamespace(
+                ingestible=True,
+                findings=(
+                    tuple(run.findings)
+                    + tuple(run.schema_assessment.findings)
+                ),
+            ),
+            lambda: str(uuid4()),
+            now,
+            repo,
+        )
+        document = {
+            **asdict(result),
+            "validation_cycle_id": cycle_id,
+            "validation_attempt_id": attempt_id,
+            "validation_run_id": run.run_id,
+            **({"pending_submission_id": resume_id} if resume_id is not None else {}),
+            # Preserve the exact relationship for this result, even after the roster changes.
+            **({"roster_membership_id": roster_membership_id}
+               if roster_membership_id is not None else {}),
+            "validation_run": run.model_dump(mode="json", by_alias=True),
+            "findings": [
+                finding.model_dump(mode="json")
+                for finding in result.findings
+            ],
+            **actual_coverage,
+        }
+        db.execute(
+            "INSERT INTO cv_results VALUES(?,?,?,?)",
+            (
+                result.validation_result_id,
+                cycle_id,
+                run.run_id,
+                encoded(document),
+            ),
+        )
+        if resume_id is not None:
+            pending_submissions.change_status(
+                db, resume_id, account_id, actor_id, "resuming", "resumed",
+            )
+        if correction:
+            lifecycle.apply_corrected_actionable_validation_result(
+                cycle_id, result, repo, repo
+            )
+        else:
+            lifecycle.apply_first_actionable_validation_result(
+                cycle_id, result, now, repo, repo
+            )
+        db.execute(
+            "UPDATE cv_attempts SET document=? WHERE attempt_id=?",
+            (
+                encoded({**attempt, "state": "completed"}),
+                attempt_id,
+            ),
+        )
+    else:
+        lot_id = outcome["lot_id"]
+        failure_reason = outcome["failure_reason"]
+        if not correction:
+            lifecycle.cancel_pending_cycle_for_validation_service_failure(
+                cycle_id,
+                submission_id,
+                "Production validation could not complete; "
+                "no actionable result was issued.",
+                now,
+                repo,
+                repo,
+            )
+        if lot_id is not None:
+            db.execute(
+                "UPDATE cv_credit_lots SET remaining=remaining+1 WHERE lot_id=?",
+                (lot_id,),
+            )
+            # Preserve the original grant for audit when restoring its credit.
+            db.execute(
+                """UPDATE cv_validation_entitlements SET reversed_at=?
+                   WHERE initial_cycle_id=? AND account_id=? AND reversed_at IS NULL""",
+                (now().isoformat(), cycle_id, account_id),
+            )
+            CreditRepository(db, roster_membership_id=roster_membership_id).record(
+                event_type="validation_credit_restored",
+                validation_cycle_id=cycle_id,
+                customer_account_id=account_id,
+                validation_credit_lot_id=lot_id,
+                actor_id=actor_id,
+                quantity=1,
+            )
+        db.execute(
+            "UPDATE cv_attempts SET document=? WHERE attempt_id=?",
+            (
+                encoded({
+                    **attempt,
+                    "state": "failed",
+                    "failure_reason": failure_reason,
+                }),
+                attempt_id,
+            ),
+        )
+        if resume_id is not None:
+            pending_submissions.change_status(
+                db, resume_id, account_id, actor_id, "resuming", "pending",
+            )
+    db.execute("DELETE FROM cv_pending_outcomes WHERE attempt_id=?", (attempt_id,))
+
+
 def submit_new_cycle(
     *, account_id, actor_id, package_name, content, request_key, entitlement_id=None,
     clarifies_request_key=None, roster_membership_id=None,
@@ -743,6 +878,7 @@ def submit_new_cycle(
                 raise ValueError(
                     "Idempotency key already identifies different report content."
                 )
+            _finish_validation(db, account_id, request_key, existing[1], actor_id)
             return existing[1]
 
         # Never turn a retry of a retained request into a paid execution.
@@ -992,115 +1128,31 @@ def submit_new_cycle(
             run, selected_coverage
         )
 
-        failure_reason = "The validation result could not be saved."
-        with store.store.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            repo = Repository(db, cycle_id)
-            result = lifecycle.produce_actionable_validation_result(
-                submission.validation_submission_id,
-                SimpleNamespace(
-                    ingestible=True,
-                    findings=(
-                        tuple(run.findings)
-                        + tuple(run.schema_assessment.findings)
-                    ),
-                ),
-                lambda: str(uuid4()),
-                now,
-                repo,
-            )
-            document = {
-                **asdict(result),
-                "validation_cycle_id": cycle_id,
-                "validation_attempt_id": attempt.validation_attempt_id,
-                "validation_run_id": run.run_id,
-                **({"pending_submission_id": resume_id} if resume_id is not None else {}),
-                # Preserve the exact relationship for this result, even after the roster changes.
-                **({"roster_membership_id": roster_membership_id}
-                   if roster_membership_id is not None else {}),
-                "validation_run": run.model_dump(mode="json", by_alias=True),
-                "findings": [
-                    finding.model_dump(mode="json")
-                    for finding in result.findings
-                ],
-                **actual_coverage,
-            }
-            db.execute(
-                "INSERT INTO cv_results VALUES(?,?,?,?)",
-                (
-                    result.validation_result_id,
-                    cycle_id,
-                    run.run_id,
-                    encoded(document),
-                ),
-            )
-            if resume_id is not None:
-                pending_submissions.change_status(
-                    db, resume_id, account_id, actor_id, "resuming", "resumed",
-                )
-            if correction:
-                lifecycle.apply_corrected_actionable_validation_result(
-                    cycle_id, result, repo, repo
-                )
-            else:
-                lifecycle.apply_first_actionable_validation_result(
-                    cycle_id, result, now, repo, repo
-                )
-            db.execute(
-                "UPDATE cv_attempts SET document=? WHERE attempt_id=?",
-                (
-                    encoded({**asdict(attempt), "state": "completed"}),
-                    attempt.validation_attempt_id,
-                ),
-            )
     except Exception as error:
-        with store.store.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            repo = Repository(db, cycle_id)
-            if not correction:
-                lifecycle.cancel_pending_cycle_for_validation_service_failure(
-                    cycle_id,
-                    submission.validation_submission_id,
-                    "Production validation could not complete; "
-                    "no actionable result was issued.",
-                    now,
-                    repo,
-                    repo,
-                )
-            if entitlement_id is None:
-                db.execute(
-                    "UPDATE cv_credit_lots SET remaining=remaining+1 WHERE lot_id=?",
-                    (credit_lot.validation_credit_lot_id,),
-                )
-                # Preserve the original grant for audit when restoring its credit.
-                db.execute(
-                    """UPDATE cv_validation_entitlements SET reversed_at=?
-                       WHERE initial_cycle_id=? AND account_id=? AND reversed_at IS NULL""",
-                    (now().isoformat(), cycle_id, account_id),
-                )
-                CreditRepository(db, roster_membership_id=roster_membership_id).record(
-                    event_type="validation_credit_restored",
-                    validation_cycle_id=cycle_id,
-                    customer_account_id=credit_lot.customer_account_id,
-                    validation_credit_lot_id=credit_lot.validation_credit_lot_id,
-                    actor_id=actor_id,
-                    quantity=1,
-                )
-            db.execute(
-                "UPDATE cv_attempts SET document=? WHERE attempt_id=?",
-                (
-                    encoded({
-                        **asdict(attempt),
-                        "state": "failed",
-                        "failure_reason": failure_reason,
-                    }),
-                    attempt.validation_attempt_id,
-                ),
-            )
-            if resume_id is not None:
-                pending_submissions.change_status(
-                    db, resume_id, account_id, actor_id, "resuming", "pending",
-                )
+        execution_error = error
+        outcome = {"failure_reason": failure_reason}
+    else:
+        execution_error = None
+        outcome = {"run": run.model_dump(mode="json", by_alias=True), "coverage": actual_coverage}
+
+    # Persist the worker decision separately from applying it. A failed terminal
+    # transaction leaves replayable evidence, never a second debit or engine run.
+    outcome.update(actor_id=actor_id, submission_id=submission.validation_submission_id,
+                   correction=bool(correction), resume_id=resume_id,
+                   roster_membership_id=roster_membership_id,
+                   lot_id=credit_lot.validation_credit_lot_id if entitlement_id is None else None)
+    with store.store.connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(
+            "INSERT INTO cv_pending_outcomes(account_id,request_key,attempt_id,document) VALUES (?,?,?,?)",
+            (account_id, request_key, attempt.validation_attempt_id, encoded(outcome)),
+        )
+    with store.store.connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        _finish_validation(db, account_id, request_key, cycle_id, actor_id)
+
+    if execution_error is not None:
+        error = execution_error
         # Only report compensation after its transaction has committed.
         disposition = (
             "The execution credit was restored."
