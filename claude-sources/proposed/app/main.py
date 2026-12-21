@@ -1,0 +1,538 @@
+import json
+import logging
+from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
+from urllib.error import HTTPError, URLError
+from http.client import HTTPException as HttpProtocolError
+from urllib.request import Request as HttpRequest
+
+from rdflib import Graph, Namespace, RDF
+from app.adapters import customer_rdf_store
+import os
+import re
+import traceback
+from urllib.parse import quote
+from pathlib import Path
+from uuid import uuid4
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict
+from workos import WorkOSClient
+
+from app.api.routes import router
+from app.core.config import settings
+from app.services.user_accounts import UserAccount, create_user_account
+from app.api.customer_validation_entry import router as customer_validation_entry_router
+from app.api.customer_invitation_pages import router as customer_invitation_pages_router
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+SITE_DIRECTORY = PROJECT_ROOT / "site"
+ACTIVE_CONFIGURATION_FILE = (
+    PROJECT_ROOT / "config" / "configuration.ttl"
+)
+
+SESSION_COOKIE_NAME = "wos_session"
+ACCOUNT_SETUP_PATH = "/account/setup"
+
+
+class AccountSetupRequest(BaseModel):
+    """Shared UAD account data and an optional company association."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    user_data: dict[str, str]
+    company_id: str | None = None
+
+
+class _ApplicationUserAccountIdGenerator:
+    def new_user_account_id(self) -> str:
+        return f"user-{uuid4()}"
+
+
+class _ApplicationUserAccountRepository:
+    """Store account records in the current application process."""
+
+    def __init__(self, application: FastAPI) -> None:
+        self.application = application
+
+    def company_exists(self, company_id: str) -> bool:
+        return company_id in self.application.state.companies
+
+    def add(self, user_account: UserAccount) -> None:
+        self.application.state.user_accounts[
+            user_account.user_account_id
+        ] = user_account
+
+
+def _user_account_response(
+    account: UserAccount,
+) -> dict[str, object]:
+    return {
+        "user_account_id": account.user_account_id,
+        "user_data": dict(account.user_data),
+        "company_id": account.company_id,
+        "account_kind": account.account_kind.value,
+    }
+
+
+def _graphdb_http_failure_category(status: int) -> str:
+    if status == 401:
+        return "authentication failed"
+    if status == 403:
+        return "access denied"
+    if 500 <= status <= 599:
+        return "service unavailable"
+    return "unexpected response"
+
+
+def verify_graphdb_availability(configuration_file: Path) -> None:
+    """Verify the deployment's graph service once, without exposing raw errors."""
+    cfg = Namespace("https://dynamicontology.com/uad36/configuration#")
+    try:
+        graph = Graph().parse(configuration_file, format="turtle")
+    except Exception:
+        raise RuntimeError(
+            "GraphDB startup configuration is unreadable or invalid Turtle. "
+            "Check startup_configuration_file."
+        ) from None
+    configurations = list(graph.subjects(RDF.type, cfg.ApplicationConfiguration))
+    if len(configurations) != 1:
+        raise RuntimeError("Expected exactly one active application configuration.")
+    endpoints = list(graph.objects(configurations[0], cfg.graphdbEndpoint))
+    if len(endpoints) != 1:
+        raise RuntimeError(
+            "Expected exactly one configured GraphDB endpoint. "
+            "Set cfg:graphdbEndpoint in the startup configuration."
+        )
+    endpoint = str(endpoints[0]).rstrip("/")
+    try:
+        parsed = urlsplit(endpoint)
+        valid = (
+            parsed.scheme in {"http", "https"}
+            and bool(parsed.hostname)
+            and not parsed.query and not parsed.fragment
+            and parsed.username is None and parsed.password is None
+            and not any(ord(character) <= 32 or ord(character) == 127 for character in endpoint)
+        )
+        # Accessing port also validates malformed/out-of-range port numbers.
+        parsed.port
+    except ValueError:
+        valid = False
+    if not valid:
+        raise RuntimeError(
+            "Invalid GraphDB service endpoint. Use an HTTP(S) service URL "
+            "without credentials, query parameters, or fragments."
+        ) from None
+
+    request = HttpRequest(
+        endpoint + "/repositories",
+        headers={"Accept": "application/sparql-results+json"},
+        method="GET",
+    )
+    category = None
+    try:
+        with customer_rdf_store.urlopen(request, timeout=5) as response:
+            if response.status != 200:
+                category = _graphdb_http_failure_category(response.status)
+            else:
+                payload = json.loads(response.read())
+                valid_payload = (
+                    isinstance(payload, dict)
+                    and isinstance(payload.get("head"), dict)
+                    and isinstance(payload["head"].get("vars"), list)
+                    and "id" in payload["head"]["vars"]
+                    and isinstance(payload.get("results"), dict)
+                    and isinstance(payload["results"].get("bindings"), list)
+                )
+                if not valid_payload:
+                    category = "unexpected response"
+    except HTTPError as error:
+        category = _graphdb_http_failure_category(error.code)
+        error.close()
+    except TimeoutError:
+        category = "timeout"
+    except URLError as error:
+        category = "timeout" if isinstance(error.reason, TimeoutError) else "connection failed"
+    except (ConnectionError, OSError):
+        category = "connection failed"
+    except (ValueError, HttpProtocolError):
+        category = "unexpected response"
+
+    if category is not None:
+        # Fixed category and validated endpoint only. Never include server
+        # bodies, HTTP reason text, credentials, or a chained transport error.
+        raise RuntimeError(
+            f"GraphDB availability check failed at {endpoint}: {category}. "
+            "Startup stopped; correct the service or access configuration and restart UAD."
+        ) from None
+    logging.getLogger("uvicorn.error").info("GraphDB availability verified.")
+
+
+@asynccontextmanager
+async def application_lifespan(application: FastAPI):
+    verify_graphdb_availability(application.state.startup_configuration_file)
+    async with _existing_lifespan(application):
+        yield
+
+
+app = FastAPI(title=settings.app_name, version="0.1.0")
+
+
+@app.exception_handler(RequestValidationError)
+async def reject_invalid_request_without_echo(request: Request, error: RequestValidationError):
+    """IS-4R1S2: reject invalid input without echoing submitted values.
+
+    FastAPI's default 422 repeats each rejected value ("input") and its
+    validation context ("ctx"). A caller may have sent raw card credentials
+    or other secrets, so keep only the error type, field location and
+    message. The field location still identifies what was rejected.
+    """
+    details = [
+        {"type": item.get("type"), "loc": list(item.get("loc", ())), "msg": item.get("msg")}
+        for item in error.errors()
+    ]
+    return JSONResponse({"detail": details}, status_code=422)
+
+
+_existing_lifespan = app.router.lifespan_context
+app.router.lifespan_context = application_lifespan
+# Deployment dependencies and workbook selection have separate configuration
+# references. Both start with the selected environment, but selecting a
+# workbook registry must not replace the deployment's GraphDB configuration.
+# A custom deployment must explicitly set startup_configuration_file before
+# entering the lifespan. Missing or invalid startup settings still fail closed.
+app.state.startup_configuration_file = ACTIVE_CONFIGURATION_FILE
+app.state.configuration_file = ACTIVE_CONFIGURATION_FILE
+app.state.workos_identity_account_links: dict[str, str] = {}
+app.state.user_accounts: dict[str, UserAccount] = {}
+app.state.companies: dict[str, object] = {}
+app.state.authorized_company_ids_by_workos_user: dict[str, set[str]] = {}
+
+
+def _authenticated_workos_user(
+    request: Request,
+    workos: WorkOSClient,
+) -> dict[str, object] | None:
+    sealed_session = request.cookies.get(SESSION_COOKIE_NAME)
+    cookie_password = os.getenv("WORKOS_COOKIE_PASSWORD")
+
+    if not sealed_session or not cookie_password:
+        return None
+
+    try:
+        session = workos.user_management.load_sealed_session(
+            session_data=sealed_session,
+            cookie_password=cookie_password,
+        )
+        authentication = session.authenticate()
+    except Exception:
+        return None
+
+    if not getattr(authentication, "authenticated", False):
+        return None
+
+    user = getattr(authentication, "user", None)
+    if hasattr(user, "to_dict"):
+        user = user.to_dict()
+
+    if not isinstance(user, dict) or not user.get("id"):
+        return None
+
+    return user
+
+
+@app.middleware("http")
+async def protect_validation_with_workos_session(
+    request: Request,
+    call_next,
+):
+    if (
+        request.method == "POST"
+        and request.url.path == "/validate/uad36"
+    ):
+        client_id = os.getenv("WORKOS_CLIENT_ID")
+        redirect_uri = os.getenv("WORKOS_REDIRECT_URI")
+
+        if not client_id or not redirect_uri:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": (
+                        "Hosted AuthKit sign-in is not configured."
+                    )
+                },
+            )
+
+        workos = WorkOSClient(
+            api_key=os.getenv("WORKOS_API_KEY"),
+            client_id=client_id,
+        )
+
+        user = _authenticated_workos_user(request, workos)
+
+        if user:
+            workos_user_id = user["id"]
+            account_links = getattr(
+                request.app.state,
+                "workos_identity_account_links",
+                {},
+            )
+
+            if account_links.get(workos_user_id):
+                return await call_next(request)
+
+            return RedirectResponse(
+                url=ACCOUNT_SETUP_PATH,
+                status_code=303,
+            )
+
+        authorization_url = (
+            workos.user_management.get_authorization_url(
+                provider="authkit",
+                redirect_uri=redirect_uri,
+            )
+        )
+        return RedirectResponse(
+            url=authorization_url,
+            status_code=303,
+        )
+
+    return await call_next(request)
+
+
+@app.post(
+    ACCOUNT_SETUP_PATH,
+    status_code=201,
+    response_model=None,
+)
+def complete_account_setup(
+    request: Request,
+    account_request: AccountSetupRequest,
+) -> dict[str, object] | JSONResponse:
+    """Create an account or return the account already linked to this identity."""
+
+    api_key = os.getenv("WORKOS_API_KEY")
+    client_id = os.getenv("WORKOS_CLIENT_ID")
+    cookie_password = os.getenv("WORKOS_COOKIE_PASSWORD")
+
+    if not api_key or not client_id or not cookie_password:
+        raise HTTPException(
+            status_code=503,
+            detail="WorkOS authentication is not configured.",
+        )
+
+    workos = WorkOSClient(
+        api_key=api_key,
+        client_id=client_id,
+    )
+    user = _authenticated_workos_user(request, workos)
+
+    if user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="A validated WorkOS session is required.",
+        )
+
+    workos_user_id = str(user["id"])
+    account_links = request.app.state.workos_identity_account_links
+    existing_account_id = account_links.get(workos_user_id)
+
+    if existing_account_id:
+        existing_account = request.app.state.user_accounts.get(
+            existing_account_id
+        )
+        if existing_account is None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "The WorkOS identity link does not resolve to a "
+                    "local UAD account."
+                ),
+            )
+
+        return JSONResponse(
+            status_code=200,
+            content=_user_account_response(existing_account),
+        )
+
+    forbidden_user_data = {
+        "password",
+        "password_hash",
+        "credential",
+        "credentials",
+    }
+    supplied_keys = {
+        key.casefold()
+        for key in account_request.user_data
+    }
+    if supplied_keys.intersection(forbidden_user_data):
+        raise HTTPException(
+            status_code=422,
+            detail="UAD account data must not contain credentials.",
+        )
+
+    company_id = account_request.company_id
+    if company_id is not None:
+        authorized_company_ids = (
+            request.app.state.authorized_company_ids_by_workos_user.get(
+                workos_user_id,
+                set(),
+            )
+        )
+        if company_id not in authorized_company_ids:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "The WorkOS identity is not authorized to join "
+                    "that company."
+                ),
+            )
+
+    repository = _ApplicationUserAccountRepository(request.app)
+
+    try:
+        account = create_user_account(
+            user_data=account_request.user_data,
+            company_id=company_id,
+            id_generator=_ApplicationUserAccountIdGenerator(),
+            account_repository=repository,
+        )
+    except ValueError as error:
+        raise HTTPException(
+            status_code=422,
+            detail=str(error),
+        ) from error
+
+    account_links[workos_user_id] = account.user_account_id
+
+    return _user_account_response(account)
+
+
+
+def _callback_error_details(error: Exception, secrets: list[str]) -> str:
+    """Report the exception and locations without source lines or local values."""
+    locations = "\n".join(
+        f"  {frame.filename}:{frame.lineno} in {frame.name}"
+        for frame in traceback.extract_tb(error.__traceback__)
+    )
+    details = f"{type(error).__name__}: {error}\n{locations}"
+    for secret in sorted(set(secrets), key=len, reverse=True):
+        if secret:
+            details = details.replace(secret, "[REDACTED]")
+            details = details.replace(quote(secret, safe=""), "[REDACTED]")
+    details = re.sub(r"sk_(?:test|live)_[A-Za-z0-9_-]+", "[REDACTED]", details)
+    details = re.sub(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "[REDACTED]", details)
+    details = re.sub(
+        r"(?i)(bearer\s+)[^\s,\"']+",
+        r"\1[REDACTED]", details,
+    )
+    details = re.sub(
+        r"(?i)((?:access_token|refresh_token|api_key|cookie_password|code)"
+        r"[\"']?\s*[:=]\s*[\"']?)[^\s&,}\"']+",
+        r"\1[REDACTED]", details,
+    )
+    return details
+
+
+@app.get("/auth/callback")
+def workos_authentication_callback(
+    code: str | None = None,
+):
+    if not code:
+        return JSONResponse(
+            status_code=400,
+            content={"detail": "An authentication code is required."},
+        )
+
+    api_key = os.getenv("WORKOS_API_KEY")
+    client_id = os.getenv("WORKOS_CLIENT_ID")
+    cookie_password = os.getenv("WORKOS_COOKIE_PASSWORD")
+
+    if not api_key or not client_id or not cookie_password:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": (
+                    "WorkOS authentication is not configured."
+                )
+            },
+        )
+
+    diagnostic_secrets = [api_key, cookie_password, code]
+    stage = "create WorkOS client"
+    try:
+        workos = WorkOSClient(
+            api_key=api_key,
+            client_id=client_id,
+        )
+        stage = "exchange authorization code"
+        authentication = workos.user_management.authenticate_with_code(
+            code=code,
+        )
+        diagnostic_secrets.extend(
+            value for value in (
+                getattr(authentication, "access_token", None),
+                getattr(authentication, "refresh_token", None),
+            ) if isinstance(value, str)
+        )
+        stage = "convert authenticated user"
+        user = authentication.user.to_dict()
+        stage = "convert impersonator"
+        impersonator = (
+            authentication.impersonator.to_dict()
+            if authentication.impersonator is not None
+            else None
+        )
+        stage = "load session sealing helper"
+        from workos.session import seal_session_from_auth_response
+
+        stage = "seal session cookie"
+        sealed_session = seal_session_from_auth_response(
+            access_token=authentication.access_token,
+            refresh_token=authentication.refresh_token,
+            user=user,
+            impersonator=impersonator,
+            cookie_password=cookie_password,
+        )
+    except Exception as error:
+        diagnostic_id = uuid4().hex
+        logging.getLogger("uvicorn.error").error(
+            "WorkOS callback failed diagnostic_id=%s stage=%s\n%s",
+            diagnostic_id,
+            stage,
+            _callback_error_details(error, diagnostic_secrets),
+        )
+        return JSONResponse(
+            status_code=401,
+            content={
+                "detail": (
+                    "The WorkOS authentication result could not be validated."
+                ),
+                "diagnostic_id": diagnostic_id
+            },
+        )
+
+    response = RedirectResponse(url="/", status_code=303)
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=sealed_session,
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        path="/",
+    )
+    return response
+
+
+app.include_router(customer_validation_entry_router)
+app.include_router(customer_invitation_pages_router)
+app.include_router(router)
+app.mount(
+    "/",
+    StaticFiles(directory=SITE_DIRECTORY, html=True),
+    name="site",
+)

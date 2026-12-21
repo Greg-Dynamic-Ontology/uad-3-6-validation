@@ -46,6 +46,14 @@ def configured_checkout(credentials):
     return StripeSandboxCheckout(credentials, success, cancel), None
 
 
+class RefundDispatchUnconfirmed(RuntimeError):
+    """Keep the committed hold for reconciliation."""
+
+
+class CheckoutBindingError(ValueError):
+    """Provider evidence does not identify the expected merchant or checkout."""
+
+
 class StripeSandboxCheckout:
     merchant_environment = "sandbox"
     allowed_checkout_origins = ("https://checkout.stripe.com",)
@@ -61,8 +69,10 @@ class StripeSandboxCheckout:
         with httpx.Client(base_url="https://api.stripe.com", timeout=10, trust_env=False,
                           headers={"Authorization": "Bearer " + self._credentials[PAYMENT_KEY]}) as client:
             account = client.get("/v1/account").raise_for_status().json()
-            if (not isinstance(account, dict) or account.get("object") != "account" or account.get("id") != self.merchant_account_id
-                    or (require_charges and account.get("charges_enabled") is not True)):
+            if (not isinstance(account, dict) or account.get("object") != "account"
+                    or account.get("id") != self.merchant_account_id):
+                raise CheckoutBindingError("Unexpected Stripe sandbox merchant")
+            if require_charges and account.get("charges_enabled") is not True:
                 raise ValueError("Stripe sandbox merchant unavailable")
             yield client, account
 
@@ -88,6 +98,101 @@ class StripeSandboxCheckout:
                     currency=currency.upper(), status="confirmed",
                     confirmed_at=datetime.now(timezone.utc).isoformat())
 
+    def refund_reference(self, payment_id, idempotency_key):
+        scope = [self.merchant_environment, self.merchant_account_id, payment_id, idempotency_key]
+        digest = hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()
+        return "uad-refund-" + digest
+
+    def verify_refund(self, *, payment_id, idempotency_key, hold):
+        """Read all matching sandbox refunds before accepting a unique outcome."""
+        reference = self.refund_reference(payment_id, idempotency_key)
+        params = {"payment_intent": payment_id, "limit": 100}
+        cursors = set()
+        match = None
+        with self._merchant_client(require_charges=False) as (client, _):
+            while True:
+                page = client.get("/v1/refunds", params=params).raise_for_status().json()
+                if (not isinstance(page, dict) or page.get("object") != "list"
+                        or not isinstance(page.get("data"), list)):
+                    return None
+                for item in page["data"]:
+                    if not isinstance(item, dict) or not isinstance(item.get("metadata"), dict):
+                        return None
+                    if item["metadata"].get("uad_refund_key") == reference:
+                        if match is not None:
+                            return None
+                        match = item
+                if page.get("has_more") is False:
+                    break
+                if page.get("has_more") is not True or not page["data"]:
+                    return None
+                cursor = page["data"][-1].get("id")
+                if not isinstance(cursor, str) or not cursor or cursor in cursors:
+                    return None
+                cursors.add(cursor)
+                params["starting_after"] = cursor
+
+        if (not match or match.get("object") != "refund" or match.get("livemode", False) is not False
+                or match.get("payment_intent") != payment_id
+                or type(match.get("amount")) is not int or match["amount"] != hold["amount_cents"]
+                or match.get("currency") != hold["currency"].lower()
+                or not isinstance(match.get("id"), str) or not re.fullmatch(r"re_[A-Za-z0-9_]+", match["id"])
+                or hold.get("refund_id", match["id"]) != match["id"]):
+            return None
+        status = match.get("status")
+        if status not in ("succeeded", "failed"):
+            return None
+        facts = dict(customer_account_id=hold["customer_account_id"], purchase_id=hold["purchase_id"],
+                     merchant_environment=self.merchant_environment, merchant_account_id=self.merchant_account_id,
+                     payment_id=payment_id, idempotency_key=idempotency_key, refund_id=match["id"],
+                     amount_cents=match["amount"], currency=match["currency"].upper(), status=status,
+                     event_type="refund." + status, event_id="refund-lookup:" + match["id"] + ":" + status)
+        if status == "failed":
+            # Never infer a zero payout from missing evidence.
+            refunded = match.get("refunded_cents")
+            if "refunded_cents" not in match:
+                charge_id = match.get("charge")
+                if not isinstance(charge_id, str) or not re.fullmatch(r"ch_[A-Za-z0-9_]+", charge_id):
+                    return None
+                with self._merchant_client(require_charges=False) as (client, _):
+                    charge = client.get(f"/v1/charges/{charge_id}").raise_for_status().json()
+                if (not isinstance(charge, dict) or charge.get("object") != "charge"
+                        or charge.get("id") != charge_id or charge.get("livemode") is not False
+                        or charge.get("payment_intent") != payment_id
+                        or charge.get("currency") != match["currency"]):
+                    return None
+                refunded = charge.get("amount_refunded")
+            if type(refunded) is not int or refunded != 0:
+                return None
+            facts.update(definitive=True, refunded_cents=0)
+        return facts
+
+    def request_refund(self, *, payment_id, amount_cents, currency, idempotency_key):
+        """Dispatch only against the originating merchant and captured payment."""
+        reference = self.refund_reference(payment_id, idempotency_key)
+        try:
+            with self._merchant_client(require_charges=False) as (client, _):
+                response = client.post(
+                    "/v1/refunds",
+                    data={"payment_intent": payment_id, "amount": str(amount_cents),
+                          "metadata[uad_refund_key]": reference},
+                    headers={"Idempotency-Key": reference},
+                ).raise_for_status().json()
+        except (httpx.HTTPError, ValueError):
+            raise RefundDispatchUnconfirmed() from None
+        if (not isinstance(response, dict) or response.get("object") != "refund"
+                or response.get("livemode") is not False
+                or response.get("payment_intent") != payment_id
+                or type(response.get("amount")) is not int or response["amount"] != amount_cents
+                or response.get("currency") != currency.lower()
+                or not isinstance(response.get("metadata"), dict)
+                or response["metadata"].get("uad_refund_key") != reference
+                or not isinstance(response.get("id"), str)
+                or not re.fullmatch(r"re_[A-Za-z0-9_]+", response["id"])):
+            raise RefundDispatchUnconfirmed()
+        # A dispatch response identifies the refund but does not settle the hold.
+        return {"refund_id": response["id"]}
+
     def create_checkout(self, *, purchase_id, price_cents, currency, **terms):
         form = {
             "mode": "payment", "client_reference_id": purchase_id,
@@ -109,12 +214,43 @@ class StripeSandboxCheckout:
             "mode": "payment", "status": "open", "payment_status": "unpaid",
             "amount_total": price_cents, "currency": currency.lower(),
         }
-        if (session.get("livemode") is not False or not session.get("id", "").startswith("cs_test_")
+        if (not isinstance(session, dict) or session.get("livemode") is not False
+                or not isinstance(session.get("id"), str) or not session["id"].startswith("cs_test_")
                 or any(session.get(k) != v for k, v in expected.items())):
-            raise ValueError("Unexpected Stripe sandbox checkout")
+            raise CheckoutBindingError("Unexpected Stripe sandbox checkout")
         return {"checkout_id": session["id"], "checkout_url": session.get("url")}
 
     notification_header = "Stripe-Signature"
+
+    def _financial_notification(self, event):
+        item = event["data"].get("object")
+        refund = event["type"] == "refund.updated"
+        prefix = "re_" if refund else "dp_"
+        if (not isinstance(item, dict) or item.get("object") != ("refund" if refund else "dispute")
+                or item.get("livemode", False) is not False
+                or not isinstance(item.get("id"), str) or not re.fullmatch(prefix + r"[A-Za-z0-9_]+", item["id"])
+                or not isinstance(item.get("payment_intent"), str)
+                or not re.fullmatch(r"pi_[A-Za-z0-9_]+", item["payment_intent"])
+                or type(item.get("amount")) is not int or item["amount"] <= 0
+                or item.get("currency") != "usd"):
+            raise ValueError("Invalid payment evidence")
+        facts = dict(event_id=event["id"], merchant_environment=self.merchant_environment,
+                     merchant_account_id=self.merchant_account_id, payment_id=item["payment_intent"],
+                     amount_cents=item["amount"], currency="USD")
+        status = item.get("status")
+        if refund:
+            metadata = item.get("metadata")
+            reference = metadata.get("uad_refund_key") if isinstance(metadata, dict) else None
+            if status != "succeeded" or not isinstance(reference, str) or not reference:
+                raise ValueError("Expected a successful referenced refund")
+            return dict(**facts, event_type="refund.succeeded", status=status,
+                        refund_id=item["id"], refund_reference=reference)
+        if event["type"] == "charge.dispute.created" and status == "needs_response":
+            return dict(**facts, event_type="dispute.opened", dispute_id=item["id"], status="open")
+        if event["type"] == "charge.dispute.closed" and status in ("won", "lost"):
+            return dict(**facts, event_type="dispute.resolved", dispute_id=item["id"],
+                        status="retained" if status == "won" else "reversed")
+        raise ValueError("Unexpected dispute transition")
 
     def verify_notification(self, *, raw_body, signature):
         """Authenticate the exact bytes before decoding any event fields."""
@@ -132,7 +268,9 @@ class StripeSandboxCheckout:
 
         event = json.loads(raw_body)
         if (not isinstance(event, dict) or event.get("object") != "event"
-                or event.get("type") not in ("checkout.session.completed", "payout.reconciliation_completed",
+                or event.get("type") not in ("checkout.session.completed", "refund.updated",
+                                             "charge.dispute.created", "charge.dispute.closed",
+                                             "payout.reconciliation_completed",
                                              "payout.updated", "payout.failed")
                 or event.get("livemode") is not False
                 or event.get("account", self.merchant_account_id) != self.merchant_account_id
@@ -141,6 +279,8 @@ class StripeSandboxCheckout:
         event_id = event.get("id")
         if not isinstance(event_id, str) or not event_id.startswith("evt_"):
             raise ValueError("Missing Stripe event reference")
+        if event["type"] in ("refund.updated", "charge.dispute.created", "charge.dispute.closed"):
+            return self._financial_notification(event)
         if event["type"].startswith("payout."):
             payout = event["data"].get("object")
             if (not isinstance(payout, dict) or payout.get("object") != "payout"

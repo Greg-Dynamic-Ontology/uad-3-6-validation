@@ -92,7 +92,7 @@ def signed_out_return_page(request: Request):
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>UAD — Sign-out return page</title>
+<title>UAD â€” Sign-out return page</title>
 <link rel="stylesheet" href="/assets/css/site.css">
 </head>
 <body>
@@ -744,7 +744,7 @@ def _registration_form(context: dict, customer_account_id: str, *,
         elif (not number.isascii() or not any(c.isalnum() for c in number)
               or any(not c.isalnum() and c not in ".-" for c in number)):
             errors["license"] = (
-                "Use only letters A–Z, digits, periods and hyphens in your license number."
+                "Use only letters Aâ€“Z, digits, periods and hyphens in your license number."
             )
         if state not in dict(_APPRAISER_JURISDICTIONS):
             errors["state"] = "Choose the issuing state or jurisdiction."
@@ -1044,7 +1044,7 @@ document.getElementById('submit-new-cycle').addEventListener('click', async (eve
   const status = document.getElementById('submission-status');
   if (!file) {{ status.textContent = 'Choose an appraisal XML report.'; return; }}
   event.currentTarget.disabled = true;
-  status.textContent = 'Validating the report…';
+  status.textContent = 'Validating the reportâ€¦';
   try {{
     const account = document.getElementById('selected-customer-account').dataset.customerAccountId;
     const response = await fetch('/validation-cycles?customer_account_id=' + encodeURIComponent(account), {{
@@ -1274,7 +1274,7 @@ def credit_package_catalog(request: Request, customer_account_id: str):
 <html lang="en">
 <head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Validation credit packages — UAD</title>
+<title>Validation credit packages â€” UAD</title>
 <link rel="stylesheet" href="/assets/css/site.css"></head>
 <body><main class="content-section">
 <h1>Validation credit packages</h1>
@@ -1560,6 +1560,22 @@ def get_credit_purchase(request: Request, purchase_id: str, customer_account_id:
     return _quote_response(purchase)
 
 
+def _record_checkout_failure(purchase_id, account_id, code, message):
+    """Preserve the first review reason without overwriting a concurrent success."""
+    with CustomerValidationStore().connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        purchase = _stored_purchase(db, purchase_id, account_id)
+        if purchase["checkout_id"] or purchase.get("checkout_failure"):
+            return
+        purchase["checkout_failure"] = {
+            "code": code, "message": message, "recorded_at": _quote_now().isoformat(),
+        }
+        db.execute(
+            "UPDATE credit_purchases SET document=? WHERE purchase_id=? AND customer_account_id=?",
+            (json.dumps(purchase), purchase_id, account_id),
+        )
+
+
 @router.post("/credit-checkouts", status_code=201)
 def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
     """Commit a pending purchase before requesting its hosted checkout.
@@ -1567,7 +1583,7 @@ def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
     Checkout initiation does not confirm payment or issue credits. A provider
     failure leaves the pending record for reconciliation; it is not discarded.
     """
-    from urllib.parse import urlsplit
+    from app.adapters.stripe_checkout import CheckoutBindingError, StripeSandboxCheckout
 
     context, account = _billing_account(request, payload.customer_account_id)
     require_same_origin_payment_request(request)
@@ -1584,6 +1600,7 @@ def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
         # Claim the key and record the pending purchase in one transaction.
         # Authorization above is repeated even for an existing outcome.
         db.execute("BEGIN IMMEDIATE")
+        existing = None
         if key is not None:
             recorded = db.execute(
                 "SELECT quote_id, purchase_id FROM credit_checkout_requests "
@@ -1602,11 +1619,19 @@ def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
                     # Replay does not depend on current catalog, quote expiry,
                     # or provider availability and performs no external call.
                     return _checkout_outcome(existing)
-                raise HTTPException(409, detail={
-                    "code": "checkout_outcome_pending",
-                    "purchase_id": existing["purchase_id"],
-                    "message": "The checkout outcome is not yet recorded. Reconciliation is required if the original request failed.",
-                })
+                # Only the configured adapter binds the provider key to the
+                # durable purchase ID. Never replay a different merchant's request.
+                if (not isinstance(provider, StripeSandboxCheckout)
+                        or provider is not getattr(request.app.state, "_configured_checkout", None)
+                        or existing["merchant_environment"] != provider.merchant_environment
+                        or existing["merchant_account_id"] != provider.merchant_account_id
+                        or existing["status"] != "pending" or existing.get("checkout_failure")
+                        or existing["checkout_id"] or existing["checkout_url"]):
+                    raise HTTPException(409, detail={
+                        "code": "checkout_outcome_pending",
+                        "purchase_id": existing["purchase_id"],
+                        "message": "The original checkout requires reconciliation.",
+                    })
         if provider is None:
             return _configuration_failure(request, "checkout")
         merchant_account_id = getattr(provider, "merchant_account_id", None)
@@ -1626,26 +1651,31 @@ def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
                 "code": "quote_expired",
                 "message": "This quote has expired. Request and accept a new quote.",
             })
-        purchase = {
-            "purchase_id": str(uuid4()),
-            "customer_account_id": payload.customer_account_id,
-            "actor_id": context["user_account_id"],
-            "quote_id": quote["quote_id"],
-            "accepted_quote": quote,
-            "merchant_environment": getattr(provider, "merchant_environment", None),
-            "merchant_account_id": merchant_account_id,
-            "status": "pending",
-            "created_at": now.isoformat(),
-            "checkout_id": None,
-            "checkout_url": None,
-        }
-        db.execute("INSERT INTO credit_purchases VALUES (?, ?, ?)", (
-            purchase["purchase_id"], payload.customer_account_id, json.dumps(purchase),
-        ))
-        if key is not None:
-            db.execute("INSERT INTO credit_checkout_requests VALUES (?, ?, ?, ?)", (
-                payload.customer_account_id, key, payload.quote_id, purchase["purchase_id"],
+        if existing is not None:
+            if existing["accepted_quote"] != quote or existing["quote_id"] != payload.quote_id:
+                raise HTTPException(409, "The original checkout terms do not match.")
+            purchase = existing
+        else:
+            purchase = {
+                "purchase_id": str(uuid4()),
+                "customer_account_id": payload.customer_account_id,
+                "actor_id": context["user_account_id"],
+                "quote_id": quote["quote_id"],
+                "accepted_quote": quote,
+                "merchant_environment": getattr(provider, "merchant_environment", None),
+                "merchant_account_id": merchant_account_id,
+                "status": "pending",
+                "created_at": now.isoformat(),
+                "checkout_id": None,
+                "checkout_url": None,
+            }
+            db.execute("INSERT INTO credit_purchases VALUES (?, ?, ?)", (
+                purchase["purchase_id"], payload.customer_account_id, json.dumps(purchase),
             ))
+            if key is not None:
+                db.execute("INSERT INTO credit_checkout_requests VALUES (?, ?, ?, ?)", (
+                    payload.customer_account_id, key, payload.quote_id, purchase["purchase_id"],
+                ))
     # The transaction is committed and the connection closed before external
     # work. The provider receives the stable purchase identity for correlation.
     try:
@@ -1667,6 +1697,13 @@ def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
             purchase_id=purchase["purchase_id"],
             customer_account_id=payload.customer_account_id,
         )
+        if existing is not None and isinstance(error, CheckoutBindingError):
+            message = "The original checkout could not be verified. Billing review is required."
+            _record_checkout_failure(purchase["purchase_id"], payload.customer_account_id,
+                                     "checkout_reconciliation_required", message)
+            return JSONResponse({
+                "detail": message, "purchase_id": purchase["purchase_id"], "diagnostic_id": diagnostic_id,
+            }, status_code=409, headers={"Cache-Control": "no-store"})
         return JSONResponse({
             "detail": "The payment provider could not start checkout. Try again later.",
             "purchase_id": purchase["purchase_id"],
@@ -1679,27 +1716,22 @@ def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
     if not isinstance(checkout_id, str) or not checkout_id.strip():
         raise HTTPException(502, "The payment provider returned no checkout identity.")
     if not is_approved_checkout_destination(provider, checkout_url):
-        # Preserve the attempted purchase and safe evidence for reconciliation.
-        # Never persist or expose the rejected URL as a checkout destination.
-        with CustomerValidationStore().connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            purchase = _stored_purchase(db, purchase["purchase_id"], payload.customer_account_id)
-            purchase["checkout_id"] = None
-            purchase["checkout_url"] = None
-            purchase["checkout_failure"] = {
-                "code": "untrusted_checkout_destination",
-                "message": "The payment provider returned a destination outside the approved checkout policy.",
-                "recorded_at": _quote_now().isoformat(),
-            }
-            db.execute(
-                "UPDATE credit_purchases SET document=? WHERE purchase_id=? AND customer_account_id=?",
-                (json.dumps(purchase), purchase["purchase_id"], payload.customer_account_id),
-            )
+        _record_checkout_failure(
+            purchase["purchase_id"], payload.customer_account_id, "untrusted_checkout_destination",
+            "The payment provider returned a destination outside the approved checkout policy.",
+        )
         raise HTTPException(502, "The payment provider returned an untrusted checkout destination.")
 
     with CustomerValidationStore().connection() as db:
         db.execute("BEGIN IMMEDIATE")
         purchase = _stored_purchase(db, purchase["purchase_id"], payload.customer_account_id)
+        # Another retry may have linked the session while this call was in flight.
+        if purchase["checkout_id"]:
+            if purchase["checkout_id"] != checkout_id or purchase["checkout_url"] != checkout_url:
+                raise HTTPException(409, "Conflicting checkout session.")
+            return _checkout_outcome(purchase)
+        if purchase.get("checkout_failure"):
+            raise HTTPException(409, "Checkout requires billing review.")
         purchase["checkout_id"] = checkout_id
         purchase["checkout_url"] = checkout_url
         if purchase.get("merchant_environment") is None:
@@ -1737,6 +1769,38 @@ def _check_checkout_metadata(payment, purchase):
     if any(metadata.get(k) != str(quote[k])
            for k in ("quote_id", "package_id", "quantity", "catalog_version")):
         raise HTTPException(409, "Checkout terms do not match the recorded quote.")
+
+
+def _bind_financial_notification(provider, facts):
+    """Resolve ownership from one paid purchase, never from provider metadata."""
+    with CustomerValidationStore().connection() as db:
+        _initialize_purchases(db)
+        rows = db.execute("""
+            SELECT purchase_id, customer_account_id FROM credit_purchases
+            WHERE json_extract(document, '$.status')='paid'
+              AND json_extract(document, '$.merchant_environment')=?
+              AND json_extract(document, '$.merchant_account_id')=?
+              AND json_extract(document, '$.payment_id')=?
+            LIMIT 2
+        """, (facts["merchant_environment"], facts["merchant_account_id"], facts["payment_id"])).fetchall()
+        if len(rows) != 1:
+            raise HTTPException(409, "No unique captured purchase.")
+        purchase_id, account = rows[0]
+        bound = dict(facts, customer_account_id=account, purchase_id=purchase_id)
+        if facts["event_type"] == "refund.succeeded":
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='credit_refunds'").fetchone():
+                raise HTTPException(409, "No refund hold.")
+            keys = db.execute("""
+                SELECT request_key FROM credit_refunds WHERE account_id=?
+                  AND json_extract(document, '$.purchase_id')=?
+                  AND json_extract(document, '$.payment_id')=?
+            """, (account, purchase_id, facts["payment_id"]))
+            reference = bound.pop("refund_reference")
+            matches = [key for key, in keys if provider.refund_reference(facts["payment_id"], key) == reference]
+            if len(matches) != 1:
+                raise HTTPException(409, "No unique refund request.")
+            bound["idempotency_key"] = matches[0]
+        return bound
 
 
 @router.post("/payment-notifications")
@@ -1791,20 +1855,23 @@ async def receive_payment_notification(request: Request):
                 return JSONResponse({"status": "unavailable", "diagnostic_id": diagnostic},
                                     status_code=503, headers={"Cache-Control": "no-store"})
             return JSONResponse({"status": status}, headers={"Cache-Control": "no-store"})
-        # Stripe returns our purchase reference. Resolve ownership from the
-        # committed checkout, never from a customer-supplied account value.
-        with CustomerValidationStore().connection() as db:
-            _initialize_purchases(db)
-            row = db.execute(
-                "SELECT customer_account_id, document FROM credit_purchases WHERE purchase_id=?",
-                (payment["purchase_id"],),
-            ).fetchone()
-        if not row:
-            raise HTTPException(409, "Unknown checkout purchase.")
-        purchase = json.loads(row["document"])
-        _check_checkout_metadata(payment, purchase)
-        payment["customer_account_id"] = row["customer_account_id"]
-        return _reconcile_verified_capture(payment, stripe_verification="signed_capture_verification")
+        if payment.get("event_type") in ("refund.succeeded", "dispute.opened", "dispute.resolved"):
+            payment = _bind_financial_notification(provider, payment)
+        else:
+            # Stripe returns our purchase reference. Resolve ownership from the
+            # committed checkout, never from a customer-supplied account value.
+            with CustomerValidationStore().connection() as db:
+                _initialize_purchases(db)
+                row = db.execute(
+                    "SELECT customer_account_id, document FROM credit_purchases WHERE purchase_id=?",
+                    (payment["purchase_id"],),
+                ).fetchone()
+            if not row:
+                raise HTTPException(409, "Unknown checkout purchase.")
+            purchase = json.loads(row["document"])
+            _check_checkout_metadata(payment, purchase)
+            payment["customer_account_id"] = row["customer_account_id"]
+            return _reconcile_verified_capture(payment, stripe_verification="signed_capture_verification")
     if isinstance(payment, dict) and payment.get("event_type") in ("dispute.opened", "dispute.resolved"):
         from app.services.validation_credits import apply_verified_dispute
 
@@ -1828,6 +1895,43 @@ async def receive_payment_notification(request: Request):
             raise HTTPException(409, "Refund evidence cannot be reconciled.") from None
         return JSONResponse({"status": "completed"}, headers={"Cache-Control": "no-store"})
     return _reconcile_verified_capture(payment)
+
+
+class CreditRefundRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    customer_account_id: str = Field(min_length=1)
+    purchase_id: str = Field(min_length=1)
+    lot_id: str = Field(min_length=1)
+    quantity: int = Field(strict=True, gt=0)
+
+
+@router.post("/credit-refunds")
+def start_credit_refund(request: Request, payload: CreditRefundRequest):
+    from app.adapters.stripe_checkout import RefundDispatchUnconfirmed
+    from app.services.validation_credits import request_credit_refund
+
+    context, _ = _billing_account(request, payload.customer_account_id)
+    require_same_origin_payment_request(request)
+    key = request.headers.get("Idempotency-Key")
+    if not key or not key.strip() or len(key) > 255:
+        raise HTTPException(400, "Idempotency-Key must contain 1 to 255 characters.")
+    provider = getattr(request.app.state, "_configured_checkout", None)
+    if not callable(getattr(provider, "request_refund", None)) or _payment_unavailable(request, provider):
+        raise HTTPException(503, "The refund provider is unavailable.")
+    headers = {"Cache-Control": "no-store"}
+    try:
+        refund = request_credit_refund(
+            store=CustomerValidationStore(), actor_id=context["user_account_id"],
+            idempotency_key=key, provider=provider, **payload.model_dump(),
+        )
+    except PermissionError:
+        raise HTTPException(403, "Billing administrator access required.") from None
+    except ValueError:
+        raise HTTPException(409, "Refund request conflicts with the purchase or an existing request.") from None
+    except RefundDispatchUnconfirmed:
+        return JSONResponse({"status": "unresolved"}, status_code=503, headers=headers)
+    return JSONResponse({"status": refund["status"]}, headers=headers,
+                        status_code=202 if refund["status"] == "held" else 200)
 
 
 @router.get("/credit-refunds/{request_key}/confirmation")
@@ -2125,7 +2229,7 @@ def credit_purchase_receipt(request: Request, purchase_id: str, customer_account
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Payment receipt — UAD 3.6</title>
+<title>Payment receipt â€” UAD 3.6</title>
 <style>
 body {{ font: 1rem/1.5 system-ui, sans-serif; color: #202a35; margin: 2rem; }}
 main {{ max-width: 48rem; margin: auto; }}
@@ -2183,7 +2287,7 @@ def credit_purchase_status(request: Request, purchase_id: str, customer_account_
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Purchase status — UAD 3.6</title>
+<title>Purchase status â€” UAD 3.6</title>
 <style>
 body {{ font: 1rem/1.5 system-ui, sans-serif; color: #202a35; margin: 2rem; }}
 main {{ max-width: 48rem; margin: auto; }}
@@ -2290,6 +2394,9 @@ def reconcile_credit_refund(
         raise HTTPException(409, "Refund is not held for reconciliation.")
 
     provider = _checkout_provider
+    configured = provider is None
+    if configured:
+        provider = getattr(request.app.state, "_configured_checkout", None)
     verify = getattr(provider, "verify_refund", None)
     if (not callable(verify) or _payment_unavailable(request, provider)
             or refund.get("merchant_environment") != provider.merchant_environment
@@ -2299,7 +2406,10 @@ def reconcile_credit_refund(
     # A lost dispatch response may leave us without a provider refund ID.
     # Query by the original payment and key, outside the write transaction.
     try:
-        facts = verify(payment_id=refund["payment_id"], idempotency_key=request_key)
+        lookup = dict(payment_id=refund["payment_id"], idempotency_key=request_key)
+        if configured:
+            lookup["hold"] = refund
+        facts = verify(**lookup)
     except Exception as error:
         diagnostic = _provider_failure("verify_refund", error, customer_account_id=account)
         return JSONResponse({"status": "unresolved", "diagnostic_id": diagnostic},
