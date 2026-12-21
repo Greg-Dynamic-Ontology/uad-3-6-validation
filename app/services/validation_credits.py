@@ -13,6 +13,9 @@ from uuid import uuid4
 
 from rdflib import Graph, Literal, Namespace, RDF, URIRef
 
+from rdflib.namespace import XSD
+
+from app.adapters.customer_rdf_store import CommitOutcomeUnconfirmedError, PersistenceUnavailableError
 from app.services.account_authorization import (
     AuthorizationResult,
     CustomerAccountActivity,
@@ -709,6 +712,10 @@ def project_purchased_credit_issuance(*, store, event_id: int, graph, _db=None):
         graph.add(triple)
 
 
+class _GrantEvidenceConflict(ValueError):
+    """A ledger grant cannot be verified against its onboarding records."""
+
+
 def project_complimentary_grant(*, store, event_id: int, graph, _db=None):
     """Derive grant provenance from one committed onboarding event, independent of balance."""
     if type(event_id) is not int or event_id <= 0:
@@ -741,31 +748,45 @@ def project_complimentary_grant(*, store, event_id: int, graph, _db=None):
         else:
             row = db.execute("""
                 SELECT g.lot_id, g.customer_account_id, g.granted_credits, a.offer_version,
-                       json_extract(h.document,'$.onboarding_event')
+                       l.payment_id
                 FROM cv_credit_history h
                 JOIN customer_signup_grants g
                   ON g.lot_id=json_extract(h.document,'$.lot_id')
                  AND g.customer_account_id=json_extract(h.document,'$.customer_account_id')
                  AND g.granted_credits=json_extract(h.document,'$.quantity')
-                JOIN appraiser_license_grants a ON a.lot_id=g.lot_id
-                 AND a.offer_version=json_extract(h.document,'$.offer_version')
-                 AND a.license_number=json_extract(h.document,'$.license_number')
-                 AND a.issuing_state=json_extract(h.document,'$.issuing_state')
                 JOIN cv_credit_lots l ON l.lot_id=g.lot_id AND l.account_id=g.customer_account_id
                  AND l.payment_id=('signup:' || g.user_account_id)
-                 AND l.payment_id=json_extract(h.document,'$.onboarding_event')
+                LEFT JOIN appraiser_license_grants a ON a.lot_id=g.lot_id
                 WHERE h.event_id=? AND json_extract(h.document,'$.kind')='introductory_credits_granted'
                   AND json_extract(h.document,'$.source')='signup'
                   AND json_type(h.document,'$.quantity')='integer'
                   AND g.granted_credits>0
+                  AND (
+                    (a.lot_id IS NOT NULL
+                     AND a.offer_version=json_extract(h.document,'$.offer_version')
+                     AND a.license_number=json_extract(h.document,'$.license_number')
+                     AND a.issuing_state=json_extract(h.document,'$.issuing_state')
+                     AND l.payment_id=json_extract(h.document,'$.onboarding_event'))
+                    OR
+                    -- Historical signup lots carry their own onboarding reference.
+                    -- Partial license evidence must never qualify as a legacy grant.
+                    (a.lot_id IS NULL
+                     AND json_type(h.document,'$.offer_version') IS NULL
+                     AND json_type(h.document,'$.license_number') IS NULL
+                     AND json_type(h.document,'$.issuing_state') IS NULL
+                     AND json_type(h.document,'$.expires_at') IS NULL
+                     AND json_extract(h.document,'$.invitation_id') IS NULL
+                     AND (json_type(h.document,'$.onboarding_event') IS NULL
+                          OR l.payment_id=json_extract(h.document,'$.onboarding_event')))
+                  )
             """, (event_id,)).fetchone()
     if row is None:
-        raise ValueError("No matching committed complimentary grant")
+        raise _GrantEvidenceConflict("No matching committed complimentary grant")
     lot_id, account_id, quantity, version, onboarding_id = row
     if any(not isinstance(v, str) or not v.strip() for v in (lot_id, account_id, onboarding_id)):
-        raise ValueError("Missing complimentary grant identifiers")
-    if not invitation and (not isinstance(version, str) or not version.strip()):
-        raise ValueError("Missing complimentary grant identifiers")
+        raise _GrantEvidenceConflict("Missing complimentary grant identifiers")
+    if version is not None and (not isinstance(version, str) or not version.strip()):
+        raise _GrantEvidenceConflict("Missing complimentary grant identifiers")
 
     fin = _FIN
     grant = _financial_resource("grant", lot_id, event_id)
@@ -786,7 +807,7 @@ def project_complimentary_grant(*, store, event_id: int, graph, _db=None):
         graph.add(triple)
     if invitation:
         graph.add((onboarding, RDF.type, fin.InvitationActivation))
-    else:
+    elif version is not None:
         offer = _financial_resource("offer", version)
         graph.add((grant, fin.offer, offer))
         graph.add((offer, RDF.type, fin.IntroductoryOffer))
@@ -910,12 +931,7 @@ def _credit_projector(kind):
     return None
 
 
-def sync_credit_provenance(*, store, event_id: int, graph):
-    """Replay one committed credit event into the caller's RDF graph.
-
-    Stable resource identities and RDF set semantics make repeated additions
-    idempotent. Always derive the triples from SQLite, even after a restart.
-    """
+def _committed_credit_projection(store, event_id):
     if type(event_id) is not int or event_id <= 0:
         raise ValueError("Expected a positive ledger event ID")
     with closing(sqlite3.connect(store.path.as_uri() + "?mode=ro", uri=True)) as db:
@@ -932,28 +948,78 @@ def sync_credit_provenance(*, store, event_id: int, graph):
     # Validate SQLite evidence before attempting any destination I/O.
     expected = Graph()
     project(store=store, event_id=event_id, graph=expected)
-    result = {
-        "event_id": event_id,
-        "financial_committed": True,
-        "provenance_status": "pending",
-    }
+    return expected
+
+
+def _credit_publication_status(expected, graph):
+    def values(source, node, predicate):
+        # GraphDB can return RDF 1.1 plain literals as explicit xsd:string.
+        return {Literal(str(value)) if isinstance(value, Literal) and value.datatype == XSD.string
+                else value for value in source.objects(node, predicate)}
+
+    complete = bool(expected)
+    for node, predicate in set(expected.subject_predicates()):
+        required = values(expected, node, predicate)
+        observed = values(graph, node, predicate)
+        if observed - required:
+            return "conflicting"
+        if observed != required:
+            complete = False
+    return "synchronized" if complete else "pending"
+
+
+def _acknowledge_credit_publication(store, destination, event_id):
+    """Record verified delivery separately from the immutable financial ledger."""
+    with closing(sqlite3.connect(store.path.as_uri() + "?mode=rw", uri=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS cv_credit_publication_receipts (
+                repository_url TEXT NOT NULL, graph_iri TEXT NOT NULL,
+                event_id INTEGER NOT NULL, verified_at TEXT NOT NULL,
+                PRIMARY KEY (repository_url, graph_iri, event_id)
+            )
+        """)
+        db.execute("""
+            INSERT INTO cv_credit_publication_receipts
+                (repository_url, graph_iri, event_id, verified_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(repository_url, graph_iri, event_id) DO NOTHING
+        """, (destination.repository_url, destination.graph_iri, event_id,
+              datetime.now(timezone.utc).isoformat()))
+
+
+def publish_credit_provenance(*, store, destination, event_id: int, actor_id: str):
+    """Publish one committed ledger event and its relationships in one GraphDB change."""
+    expected = _committed_credit_projection(store, event_id)
+    result = dict(event_id=event_id, financial_committed=True, provenance_status="pending")
+    try:
+        status = _credit_publication_status(expected, destination.retrieve())
+        if status == "pending" and expected:
+            destination.apply_change(additions=expected, removals=Graph(), actor_id=actor_id)
+            status = _credit_publication_status(expected, destination.retrieve())
+        result["provenance_status"] = status
+    except (ConnectionError, TimeoutError, PersistenceUnavailableError, CommitOutcomeUnconfirmedError):
+        # Leave the ledger intact. A retry reads committed evidence before writing.
+        return result
+    if status == "synchronized":
+        _acknowledge_credit_publication(store, destination, event_id)
+    return result
+
+
+def sync_credit_provenance(*, store, event_id: int, graph):
+    """Replay one committed credit event into the caller's RDF graph.
+
+    Stable resource identities and RDF set semantics make repeated additions
+    idempotent. Always derive the triples from SQLite, even after a restart.
+    """
+    expected = _committed_credit_projection(store, event_id)
+    result = dict(event_id=event_id, financial_committed=True, provenance_status="pending")
     try:
         for triple in expected:
             if triple not in graph:
                 graph.add(triple)
-        # A destination may accept writes without making all of them visible.
-        if expected and all(triple in graph for triple in expected):
-            # Membership alone cannot rule out a second quantity on the same event.
-            for node, quantity in expected.subject_objects(_FIN.creditQuantity):
-                observed = set(graph.objects(node, _FIN.creditQuantity))
-                if observed - {quantity}:
-                    result["provenance_status"] = "conflicting"
-                    return result
-                if not observed:
-                    return result
-            result["provenance_status"] = "synchronized"
+        result["provenance_status"] = _credit_publication_status(expected, graph)
     except (ConnectionError, TimeoutError):
-        # A partial write is safe to replay using the original event identity.
         return result
     return result
 
@@ -965,6 +1031,17 @@ def _require_provenance_operator(operator_id, customer_account_id, authorize):
         raise PermissionError("Credit provenance operation is not authorized")
 
 
+_LOT_STATE_EVENTS = {"credit_lot_held", "credit_lot_expired", "credit_lot_removed"}
+
+
+def _publication_exception(event_id, kind):
+    """Classify events without an RDF projector. Lot states already affect the balance."""
+    if kind in _LOT_STATE_EVENTS:
+        return None
+    return {"event_id": event_id,
+            "kind": "reconciliation_required" if kind == "reconciliation_required" else "unsupported"}
+
+
 def recover_credit_provenance(*, store, graph, customer_account_id, operator_id, authorize):
     """Recover supported credit events for one account using a trusted authorization check.
 
@@ -973,26 +1050,81 @@ def recover_credit_provenance(*, store, graph, customer_account_id, operator_id,
     """
     _require_provenance_operator(operator_id, customer_account_id, authorize)
 
-    with closing(sqlite3.connect(store.path.as_uri() + "?mode=ro", uri=True)) as db:
-        rows = db.execute("""
-            SELECT event_id, json_extract(document, '$.kind'), json_extract(document, '$.event_type')
-            FROM cv_credit_history
-            WHERE json_extract(document, '$.customer_account_id') = ?
-            ORDER BY event_id
-        """, (customer_account_id,))
-        event_ids = [key for key, kind, event_type in rows
-                     if _credit_projector(kind or event_type) is not None]
+    return _recover_credit_events(
+        store, customer_account_id,
+        lambda key: sync_credit_provenance(store=store, graph=graph, event_id=key),
+    )
 
+
+def recover_credit_publications(*, store, destination, customer_account_id, operator_id, authorize):
+    """Replay committed ledger work without a receipt for this GraphDB destination."""
+    _require_provenance_operator(operator_id, customer_account_id, authorize)
+    return _recover_credit_events(
+        store, customer_account_id,
+        lambda key: publish_credit_provenance(
+            store=store, destination=destination, event_id=key, actor_id=operator_id),
+        destination=destination,
+    )
+
+
+def _recover_credit_events(store, customer_account_id, publish, *, destination=None):
+    # Before the first successful publication every ledger event is outstanding.
+    # Close the discovery connection before any remote transaction begins.
+    with _projection_db(store) as db:
+        query = """
+            SELECT h.event_id, h.document FROM cv_credit_history AS h
+            WHERE json_extract(h.document, '$.customer_account_id') = ?
+        """
+        params = [customer_account_id]
+        if destination is not None and db.execute("""
+            SELECT 1 FROM sqlite_master
+            WHERE type='table' AND name='cv_credit_publication_receipts'
+        """).fetchone():
+            query += """
+                AND NOT EXISTS (
+                    SELECT 1 FROM cv_credit_publication_receipts AS r
+                    WHERE r.repository_url=? AND r.graph_iri=? AND r.event_id=h.event_id
+                )
+            """
+            params.extend((destination.repository_url, destination.graph_iri))
+        rows = db.execute(query + " ORDER BY h.event_id", params)
+        event_ids = []
+        unresolved = []
+        for key, document in rows:
+            event = json.loads(document)
+            kind = event.get("kind") or event.get("event_type")
+            if _credit_projector(kind) is not None:
+                event_ids.append(key)
+                continue
+            issue = _publication_exception(key, kind)
+            if issue is None:
+                continue
+            # Only the authorized operator receives the provider references.
+            if kind == "reconciliation_required":
+                for field in ("payment_id", "refund_id", "dispute_id", "resolution_event_id"):
+                    if field in event:
+                        issue[field] = event[field]
+            unresolved.append(issue)
+
+    total = len(event_ids) + len(unresolved)
     synchronized = 0
     for event_id in event_ids:
-        result = sync_credit_provenance(store=store, graph=graph, event_id=event_id)
+        try:
+            result = publish(event_id)
+        except _GrantEvidenceConflict:
+            # Projection failed before publication. Keep foreign account details private.
+            unresolved.append({"event_id": event_id, "kind": "conflicting"})
+            continue
         if result["provenance_status"] == "synchronized":
             synchronized += 1
-    return {
-        "total": len(event_ids),
+    progress = {
+        "total": total,
         "synchronized": synchronized,
-        "pending": len(event_ids) - synchronized,
+        "pending": total - synchronized,
     }
+    if unresolved:
+        progress["unresolved"] = unresolved
+    return progress
 
 
 def reconcile_credit_provenance(*, store, graph, customer_account_id):
@@ -1016,6 +1148,7 @@ def _reconciled_graph(store, graph, customer_account_id, _db=None):
 
     expected = Graph()
     events = {}
+    issues = []
     blocked = set()
     as_of = now()
     with _projection_db(store, _db) as db:
@@ -1030,13 +1163,16 @@ def _reconciled_graph(store, graph, customer_account_id, _db=None):
             event = json.loads(document)
             kind = event.get("kind") or event.get("event_type")
             lot = event.get("lot_id") or event.get("validation_credit_lot_id")
-            if kind in {"credit_lot_held", "credit_lot_expired", "credit_lot_removed"}:
+            if kind in _LOT_STATE_EVENTS:
                 blocked.add(lot)
             if (kind == "introductory_credits_granted" and event.get("expires_at")
                     and as_of >= datetime.fromisoformat(event["expires_at"])):
                 blocked.add(lot)
             project = _credit_projector(kind)
             if project is None:
+                issue = _publication_exception(key, kind)
+                if issue is not None:
+                    issues.append(issue)
                 continue
             project(store=store, event_id=key, graph=expected, _db=db)
             subject, = expected.subjects(_FIN.ledgerEventId, Literal(key))
@@ -1047,7 +1183,6 @@ def _reconciled_graph(store, graph, customer_account_id, _db=None):
     # from SQLite in scope even when their RDF account links are damaged.
     candidates = _account_provenance_nodes(graph, customer_account_id)
     candidates.update(subject for subject, _, _ in events.values())
-    issues = []
     rdf_available = 0
     for key, (subject, effect, lot) in events.items():
         # The corrected link can be visible before the final audit marker.
@@ -1250,7 +1385,9 @@ def inspect_credit_provenance(*, store, graph, customer_account_id, user_id):
             if offer is not None:
                 row["offer_version"] = str(expected.value(offer, _FIN.offerVersion))
             else:
-                row["source"] = "invitation"
+                onboarding = expected.value(node, _FIN.onboardingEvent)
+                row["source"] = ("invitation" if (onboarding, RDF.type, _FIN.InvitationActivation)
+                                 in expected else "signup")
         else:
             origin = expected.value(node, _FIN.creditOrigin)
             row.update(kind=str(expected.value(node, _FIN.changeKind)),

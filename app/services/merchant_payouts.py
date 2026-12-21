@@ -122,6 +122,60 @@ def reconcile_payout(store, provider, payout):
         return evidence["reconciliation_status"]
 
 
+def recover_payout_provenance(*, store, graph, merchant_environment, merchant_account_id,
+                              operator_id, authorize):
+    """Replay committed merchant payouts independently of customer credit history."""
+    scope = (merchant_environment, merchant_account_id)
+    if (not all(isinstance(v, str) and v.strip() for v in (operator_id, *scope))
+            or not callable(authorize) or authorize(operator_id, *scope) is not True):
+        raise PermissionError("Payout recovery access denied")
+
+    with closing(sqlite3.connect(store.path.as_uri() + "?mode=ro", uri=True)) as db:
+        # The first payout creates this table.
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='merchant_payouts'").fetchone():
+            return
+        payouts = db.execute("""
+            SELECT payout_id, document FROM merchant_payouts
+            WHERE environment=? AND merchant=?
+              AND (json_extract(document, '$.payout_status')='failed'
+                   OR (json_extract(document, '$.payout_status')='paid'
+                       AND json_extract(document, '$.reconciliation_status')='reconciled'))
+            ORDER BY payout_id
+        """, scope).fetchall()
+
+    for payout_id, document in payouts:
+        key = (*scope, payout_id)
+        evidence = json.loads(document)
+        if evidence["payout_status"] == "failed":
+            _project_failed_payout(graph, key, evidence)
+        else:
+            _project_paid_evidence(graph, key, evidence)
+
+
+def _project_failed_payout(graph, key, evidence):
+    """Rebuild historical proofs from SQLite even when the destination is empty."""
+    event_id = evidence.get("event_id")
+    if ((evidence.get("merchant_environment"), evidence.get("merchant_account_id"),
+         evidence.get("payout_id")) != key
+            or not all(isinstance(v, str) and v.strip() for v in (*key, event_id))):
+        raise ValueError("Invalid payout failure identity")
+
+    for prior in evidence.get("prior_evidence", []):
+        if prior.get("payout_status") == "paid" and prior.get("reconciliation_status") == "reconciled":
+            _project_paid_evidence(graph, key, prior, historical=True)
+
+    deposit = _financial_resource("payout", *key)
+    failure = _financial_resource("payout-failure", *key, event_id)
+    graph.add((deposit, RDF.type, _FIN.MerchantPayout))
+    graph.add((deposit, _FIN.payoutId, Literal(key[2])))
+    graph.add((failure, RDF.type, _FIN.PayoutFailure))
+    graph.add((failure, _FIN.providerEventId, Literal(event_id)))
+    if evidence.get("failure_code"):
+        graph.add((failure, _FIN.failureCode, Literal(evidence["failure_code"])))
+    graph.remove((deposit, _FIN.reconciliation, None))
+    graph.set((deposit, _FIN.currentFailure, failure))
+
+
 def project_reconciled_payout(*, store, graph, merchant_environment, merchant_account_id, payout_id):
     """Project committed settlement evidence without contacting the provider."""
     scope = (merchant_environment, merchant_account_id)
@@ -133,7 +187,12 @@ def project_reconciled_payout(*, store, graph, merchant_environment, merchant_ac
         """, key).fetchone()
     if row is None:
         raise ValueError("No committed payout for this merchant")
-    evidence = json.loads(row[0])
+    _project_paid_evidence(graph, key, json.loads(row[0]))
+
+
+def _project_paid_evidence(graph, key, evidence, *, historical=False):
+    scope = key[:2]
+    payout_id = key[2]
     if ((evidence.get("merchant_environment"), evidence.get("merchant_account_id"),
          evidence.get("payout_id")) != key
             or evidence.get("payout_status") != "paid"
@@ -170,7 +229,8 @@ def project_reconciled_payout(*, store, graph, merchant_environment, merchant_ac
     graph.add((deposit, _FIN.payoutId, Literal(payout_id)))
     graph.add((deposit, _FIN.currency, Literal(currency)))
     graph.add((deposit, _FIN.amountCents, Literal(paid)))
-    graph.add((deposit, _FIN.reconciliation, proof))
+    link = _FIN.priorReconciliation if historical else _FIN.reconciliation
+    graph.add((deposit, link, proof))
     graph.add((proof, RDF.type, _FIN.PayoutReconciliation))
     graph.add((proof, _FIN.providerEventId, Literal(event_id)))
     for predicate, cents in amounts.items():
