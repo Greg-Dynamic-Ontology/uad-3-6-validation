@@ -191,7 +191,7 @@ Feature: Enable controlled production Stripe payment processing for UAD
       When GraphDB returns and synchronization runs twice
       Then RDF reflects one purchase and one grant without a second balance change
 
-    @IT-98R6S2
+      @IT-98R6S2
     Scenario Outline: Reconcile a refund against the original purchase
       Given an approved eligible refund with the refundable credits held under IT-83
       When the verified provider outcome is <outcome>

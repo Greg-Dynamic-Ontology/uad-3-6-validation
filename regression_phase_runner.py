@@ -511,6 +511,8 @@ def main():
     os.chdir(ROOT)
     # Do not allow inherited pytest selectors/maxfail flags to hide coverage.
     os.environ.pop("PYTEST_ADDOPTS", None)
+    # Cover collection, both workers and their child processes, including gaps between tests.
+    os.environ["UAD_REGRESSION"] = "1"
     os.environ["PYTHONUNBUFFERED"] = "1"
     os.environ["PYTHONIOENCODING"] = "utf-8"
     if args.worker:

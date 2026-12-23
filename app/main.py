@@ -369,6 +369,13 @@ async def reject_invalid_request_without_echo(request: Request, error: RequestVa
         {"type": item.get("type"), "loc": list(item.get("loc", ())), "msg": item.get("msg")}
         for item in error.errors()
     ]
+    if (request.scope.get("endpoint") is customer_validation_entry.start_credit_checkout
+            and isinstance(error.body, dict)
+            and any(d["loc"] == ["body", "quantity"] and d["type"] == "extra_forbidden"
+                    for d in details)):
+        from starlette.concurrency import run_in_threadpool
+
+        await run_in_threadpool(customer_validation_entry.log_rejected_checkout_quantity, request, error.body)
     return JSONResponse({"detail": details}, status_code=422)
 
 

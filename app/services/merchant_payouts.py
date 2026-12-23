@@ -267,6 +267,33 @@ def _verification_credit(db, tables, purchase):
     return rows[0][0] if len(rows) == 1 else None
 
 
+def _live_refund_stage(db, tables, approval, purchase):
+    """Only the approved request on the original production payment can count."""
+    key = approval.get("refund_request_key")
+    account = purchase.get("customer_account_id")
+    if ("credit_refunds" not in tables or not account or not purchase.get("payment_id")
+            or not isinstance(key, str) or not key.strip()):
+        return "pending"
+    row = db.execute(
+        "SELECT document FROM credit_refunds WHERE account_id=? AND request_key=?",
+        (account, key),
+    ).fetchone()
+    refund = json.loads(row[0]) if row else {}
+    expected = dict(merchant_environment="production", merchant_account_id=approval["merchant_account_id"],
+                    customer_account_id=account, purchase_id=approval["purchase_id"],
+                    payment_id=purchase["payment_id"], idempotency_key=key)
+    if not isinstance(refund, dict) or not expected.items() <= refund.items():
+        return "pending"
+    if refund.get("status") == "failed":
+        return "failed"
+    if refund.get("status") == "completed" and all(
+        isinstance(refund.get(field), str) and refund[field].strip()
+        for field in ("refund_id", "provider_event_id", "completed_at")
+    ):
+        return "completed"
+    return "pending"
+
+
 def record_production_verification(store, *, procedure_id):
     """Report an operator-approved procedure from committed records only.
 
@@ -335,6 +362,19 @@ def record_production_verification(store, *, procedure_id):
                       checkout_id=checkout, payment_id=payment, issuance_event_id=issuance,
                       payout_id=payout.get("payout_id"), stages=stages, production_ready=ready,
                       reconciliation_status=payout.get("reconciliation_status", "unverified"))
+        if approval.get("procedure_type") == "IT-98":
+            stages["refund"] = _live_refund_stage(db, tables, approval, purchase)
+            if stages["payout"] in ("unverified", "in_transit"):
+                stages["payout"] = "pending"
+            report["production_ready"] = ready and stages["refund"] == "completed"
+            # Full LQAS sign-off remains manual, even with complete financial evidence.
+            if "failed" in stages.values():
+                report["result"] = "RED"
+            elif not report["production_ready"]:
+                report["result"] = "INCOMPLETE"
+            else:
+                report["result"] = "AWAITING_SIGN_OFF"
+
         db.execute("""CREATE TABLE IF NOT EXISTS production_verification_reports (
             report_id INTEGER PRIMARY KEY, procedure_id TEXT NOT NULL, document TEXT NOT NULL)""")
         previous = db.execute("""

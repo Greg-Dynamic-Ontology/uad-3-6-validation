@@ -2026,6 +2026,141 @@ def _record_checkout_failure(purchase_id, account_id, code, message):
         )
 
 
+def log_rejected_checkout_quantity(request: Request, body: dict):
+    """Identify the package only from an authorized, account-scoped quote."""
+    import logging
+    import sqlite3
+
+    account_id = body.get("customer_account_id")
+    quote_id = body.get("quote_id")
+    if not isinstance(account_id, str) or not isinstance(quote_id, str):
+        return
+    try:
+        _billing_account(request, account_id)
+        require_same_origin_payment_request(request)
+        with CustomerValidationStore().connection() as db:
+            quote = _stored_quote(db, quote_id, account_id)
+    except (HTTPException, sqlite3.Error, json.JSONDecodeError):
+        # A missing or inaccessible quote must not change the validation response.
+        return
+    logging.getLogger("uad.payments").warning(
+        "Rejected client-supplied checkout quantity for package_id=%s", quote["package_id"],
+        extra={"event_type": "checkout_quantity_rejected", "package_id": quote["package_id"]},
+    )
+
+
+class SuspendLiveSalesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+def _live_sales_snapshot(db, merchant):
+    # The latest committed transition is the state. Call under BEGIN IMMEDIATE.
+    db.execute("""CREATE TABLE IF NOT EXISTS live_sales_audit (
+        transition_id INTEGER PRIMARY KEY, merchant TEXT NOT NULL, document TEXT NOT NULL
+    )""")
+    row = db.execute("""SELECT transition_id, document FROM live_sales_audit
+                        WHERE merchant=? ORDER BY transition_id DESC LIMIT 1""",
+                     (merchant,)).fetchone()
+    return (row[0], json.loads(row[1])["new_state"]) if row else (0, "active")
+
+
+def _live_sales_state(db, merchant):
+    return _live_sales_snapshot(db, merchant)[1]
+
+
+def _live_sales_context(request):
+    identity = _verified_identity(request)
+    if not identity or not identity.get("id"):
+        raise HTTPException(401, "Sign in required.")
+    require_same_origin_payment_request(request)
+    if identity.get("email_verified") is not True:
+        raise HTTPException(403, "Permission denied.")
+    provider = getattr(request.app.state, "_configured_checkout", None)
+    merchant = getattr(provider, "merchant_account_id", None)
+    if getattr(provider, "merchant_environment", None) != "production" or not merchant:
+        raise HTTPException(503, "Live merchant unavailable.")
+    return identity["id"], provider, merchant
+
+
+def _live_sales_operator(db, identity_id, merchant, action):
+    return db.execute("""
+        SELECT u.user_account_id FROM entry_users u
+        JOIN account_permission_grants g ON g.user_account_id=u.user_account_id
+        JOIN entry_accounts a ON a.customer_account_id=g.customer_account_id
+        JOIN persona_assignments p ON p.user_account_id=u.user_account_id
+            AND p.scope=g.customer_account_id
+        WHERE u.workos_user_id=? AND u.phone_verified=1 AND a.active=1
+            AND p.persona_code='financial_operator' AND p.active=1
+            AND g.permission=? AND g.active=1
+    """, (identity_id, f"production:merchant:{merchant}:{action}_live_sales")).fetchone()
+
+
+@router.post("/live-sales/suspend")
+def suspend_live_sales(request: Request, payload: SuspendLiveSalesRequest):
+    identity_id, _, merchant = _live_sales_context(request)
+    with CustomerValidationStore().connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        operator = _live_sales_operator(db, identity_id, merchant, "suspend")
+        if not operator:
+            raise HTTPException(403, "Permission denied.")
+        state = _live_sales_state(db, merchant)
+        if state != "active":
+            raise HTTPException(409, "Live sales already suspended.")
+        transition = dict(merchant_environment="production", merchant_account_id=merchant,
+                          actor_id=operator[0], reason=payload.reason, previous_state=state,
+                          new_state="suspended", recorded_at=datetime.now(timezone.utc).isoformat())
+        db.execute("INSERT INTO live_sales_audit (merchant, document) VALUES (?, ?)",
+                   (merchant, json.dumps(transition)))
+    return {"status": "suspended"}
+
+
+class ResumeLiveSalesRequest(SuspendLiveSalesRequest):
+    approved: bool = Field(default=False, strict=True)
+
+
+@router.post("/live-sales/resume")
+def resume_live_sales(request: Request, payload: ResumeLiveSalesRequest):
+    identity_id, provider, merchant = _live_sales_context(request)
+    store = CustomerValidationStore()
+    with store.connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        operator = _live_sales_operator(db, identity_id, merchant, "resume")
+        reviewed = _live_sales_snapshot(db, merchant)
+
+    # Provider reads must never hold the SQLite writer lock.
+    blocker = "permission_denied"
+    if operator:
+        blocker = provider.live_sales_blocker(_CREDIT_PACKAGES, _CREDIT_CATALOG_CURRENCY)
+
+    with store.connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        actor = db.execute("SELECT user_account_id FROM entry_users WHERE workos_user_id=?",
+                           (identity_id,)).fetchone()
+        if not actor:
+            raise HTTPException(403, "Permission denied.")
+        if not operator or operator[0] != actor[0] or not _live_sales_operator(db, identity_id, merchant, "resume"):
+            blocker = "permission_denied"
+        current = _live_sales_snapshot(db, merchant)
+        _, state = current
+        if current != reviewed or state != "suspended":
+            blocker = blocker or "sales_state_changed"
+        if not payload.approved:
+            blocker = blocker or "approval_required"
+        event = dict(merchant_environment="production", merchant_account_id=merchant,
+                     actor_id=actor[0], reason=payload.reason, action="resume",
+                     approved=payload.approved, outcome="denied" if blocker else "approved",
+                     blocker=blocker, previous_state=state, new_state=state if blocker else "active",
+                     recorded_at=datetime.now(timezone.utc).isoformat())
+        db.execute("INSERT INTO live_sales_audit (merchant, document) VALUES (?, ?)",
+                   (merchant, json.dumps(event)))
+    if not blocker:
+        return {"status": "active"}
+    # Commit the denial before returning the error.
+    raise HTTPException(403 if blocker == "permission_denied" else 409,
+                        detail={"code": blocker, "message": "Live checkout remains suspended."})
+
+
 @router.post("/credit-checkouts", status_code=201)
 def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
     """Commit a pending purchase before requesting its hosted checkout.
@@ -2033,7 +2168,10 @@ def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
     Checkout initiation does not confirm payment or issue credits. A provider
     failure leaves the pending record for reconciliation; it is not discarded.
     """
-    from app.adapters.stripe_checkout import CheckoutBindingError, StripeSandboxCheckout
+    from app.adapters.stripe_checkout import (
+        CheckoutBindingError, MerchantChargesDisabled, MerchantMismatch,
+        StripeProductionCheckout, StripeSandboxCheckout,
+    )
 
     context, account = _billing_account(request, payload.customer_account_id)
     require_same_origin_payment_request(request)
@@ -2071,7 +2209,7 @@ def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
                     return _checkout_outcome(existing)
                 # Only the configured adapter binds the provider key to the
                 # durable purchase ID. Never replay a different merchant's request.
-                if (not isinstance(provider, StripeSandboxCheckout)
+                if (not isinstance(provider, (StripeSandboxCheckout, StripeProductionCheckout))
                         or provider is not getattr(request.app.state, "_configured_checkout", None)
                         or existing["merchant_environment"] != provider.merchant_environment
                         or existing["merchant_account_id"] != provider.merchant_account_id
@@ -2089,6 +2227,25 @@ def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
             raise HTTPException(503, "The payment provider merchant account is not configured.")
         if _payment_unavailable(request, provider):
             raise HTTPException(503, "The payment provider is not configured for this environment.")
+        if getattr(provider, "merchant_environment", None) == "production":
+            # Remember refused requests separately: they have no purchase or Stripe session.
+            db.execute("""CREATE TABLE IF NOT EXISTS rejected_live_checkouts (
+                merchant TEXT NOT NULL, account TEXT NOT NULL, request_ref TEXT NOT NULL,
+                PRIMARY KEY (merchant, account, request_ref)
+            )""")
+            ref = "key:" + key if key is not None else "quote:" + payload.quote_id
+            scope = (merchant_account_id, payload.customer_account_id, ref)
+            if _live_sales_state(db, merchant_account_id) != "active":
+                if existing is None:
+                    db.execute("INSERT OR IGNORE INTO rejected_live_checkouts VALUES (?, ?, ?)", scope)
+                # Return normally so the rejection commits under the checkout lock.
+                return JSONResponse(status_code=409, content={"detail": {
+                    "code": "live_sales_suspended", "message": "New live checkout is suspended.",
+                }})
+            if db.execute("""SELECT 1 FROM rejected_live_checkouts
+                             WHERE merchant=? AND account=? AND request_ref=?""", scope).fetchone():
+                raise HTTPException(409, detail={"code": "checkout_previously_rejected",
+                                                 "message": "Start a new checkout request."})
         quote = _stored_quote(db, payload.quote_id, payload.customer_account_id)
         now = _quote_now()
         if quote["status"] != "accepted":
@@ -2144,6 +2301,8 @@ def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
         # exception is not chained, logged or returned (IS-4R3S1).
         diagnostic_id = _provider_failure(
             "checkout_start", error,
+            package_id=quote["package_id"],
+            setting=MERCHANT_SETTING if isinstance(error, (MerchantMismatch, MerchantChargesDisabled)) else None,
             purchase_id=purchase["purchase_id"],
             customer_account_id=payload.customer_account_id,
         )
@@ -2308,6 +2467,10 @@ async def receive_payment_notification(request: Request):
         if payment.get("event_type") in ("refund.succeeded", "dispute.opened", "dispute.resolved"):
             payment = _bind_financial_notification(provider, payment)
         else:
+            if provider.merchant_environment == "production":
+                return _reconcile_verified_capture(
+                    payment, production_merchant=provider.merchant_account_id,
+                )
             # Stripe returns our purchase reference. Resolve ownership from the
             # committed checkout, never from a customer-supplied account value.
             with CustomerValidationStore().connection() as db:
@@ -2407,7 +2570,8 @@ def _unimplemented_verified_payment():
         "detail": "Verified payment notification processing is not implemented.",
     }, status_code=501, headers={"Cache-Control": "no-store"})
 
-def _reconcile_verified_capture(payment, *, settlement=None, stripe_verification=None):
+def _reconcile_verified_capture(payment, *, settlement=None, stripe_verification=None,
+                                production_merchant=None):
     """Retain inconsistent verified financial facts without paying a purchase.
 
     The adapter returns normalized facts, not raw payloads or secrets.
@@ -2421,6 +2585,9 @@ def _reconcile_verified_capture(payment, *, settlement=None, stripe_verification
         "customer_account_id", "checkout_id", "amount_cents", "currency",
         "merchant_environment", "merchant_account_id",
     )
+    if production_merchant is not None:
+        # Never trust a customer identity from a mismatched production event.
+        fields = tuple(name for name in fields if name != "customer_account_id")
     if (
         not isinstance(payment, dict)
         or any(not isinstance(payment.get(name), str) or not payment[name].strip()
@@ -2476,11 +2643,23 @@ def _reconcile_verified_capture(payment, *, settlement=None, stripe_verification
                 "merchant_account_id": purchase.get("merchant_account_id"),
                 "customer_account_id": purchase["customer_account_id"],
             }
+            if production_merchant is not None:
+                del expected["customer_account_id"]
             discrepancies = [
                 {"field": field, "expected": value, "actual": facts[field]}
                 for field, value in expected.items()
                 if facts[field] != value
             ]
+        if production_merchant is not None:
+            # Check the endpoint binding even if the checkout ID is unknown.
+            for field, configured in (("merchant_environment", "production"),
+                                      ("merchant_account_id", production_merchant)):
+                if facts[field] != configured and not any(d["field"] == field for d in discrepancies):
+                    discrepancies.append({"field": field, "expected": configured, "actual": facts[field]})
+            if not discrepancies:
+                # Validate the signed package terms before the shared, atomic
+                # issuance path credits the owner of the stored purchase.
+                _check_checkout_metadata(payment, purchase)
         if not discrepancies:
             _initialize_payment_issuances(db)
             issued = db.execute(
