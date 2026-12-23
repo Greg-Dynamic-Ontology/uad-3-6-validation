@@ -121,7 +121,8 @@ def test_it_85_r4_s3_show_a_client_only_its_reports(tmp_path, monkeypatch):
                                   (f"user_{who}",)).fetchone()[0]
                 assert db.execute("UPDATE entry_users SET phone_verified=1 WHERE user_account_id=?",
                                   (user,)).rowcount == 1
-                db.execute("INSERT INTO entry_memberships VALUES (?, ?, 'validator', 1)",
+                db.execute("INSERT INTO entry_memberships VALUES (?, ?, 'validator', 1) "
+                           "ON CONFLICT(customer_account_id, user_account_id, role) DO NOTHING",
                            (account, user))
 
             # Fund both clients as well as the appraiser so IT-85R5 can change billing.

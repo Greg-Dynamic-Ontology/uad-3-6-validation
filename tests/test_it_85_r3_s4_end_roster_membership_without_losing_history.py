@@ -150,11 +150,11 @@ def test_it_85_r3_s4_end_roster_membership_without_losing_history(tmp_path, monk
                 "UPDATE entry_users SET phone_verified=1 WHERE workos_user_id=?",
                 ("user_colorado",),
             ).rowcount == 1
-            db.execute(
-                """INSERT INTO entry_memberships
-                   SELECT ?, user_account_id, 'validator', 1 FROM entry_users
-                   WHERE workos_user_id=?""", (target, "user_colorado"),
-            )
+            assert db.execute(
+                """SELECT 1 FROM entry_memberships JOIN entry_users USING(user_account_id)
+                   WHERE customer_account_id=? AND workos_user_id=? AND role='validator' AND active=1""",
+                (target, "user_colorado"),
+            ).fetchone()
             db.execute("INSERT INTO account_validation_cycles VALUES (?, ?, ?)",
                        ("prior-cycle", target, "closed"))
             db.execute("INSERT INTO cv_cycles VALUES (?, ?)", ("prior-cycle", json.dumps({

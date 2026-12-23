@@ -121,7 +121,8 @@ def test_it_85_r4_s2_run_a_validation_for_no_client(tmp_path, monkeypatch):
                                   (f"user_{who}",)).fetchone()[0]
                 assert db.execute("UPDATE entry_users SET phone_verified=1 WHERE user_account_id=?",
                                   (user,)).rowcount == 1
-                db.execute("INSERT INTO entry_memberships VALUES (?, ?, 'validator', 1)",
+                db.execute("INSERT INTO entry_memberships VALUES (?, ?, 'validator', 1) "
+                           "ON CONFLICT(customer_account_id, user_account_id, role) DO NOTHING",
                            (account, user))
 
         def sign_in(who):

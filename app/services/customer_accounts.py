@@ -15,6 +15,24 @@ from hashlib import sha256
 import json
 
 
+def list_human_personas() -> dict[str, str]:
+    """Return a fresh catalog of human responsibilities without granting permissions."""
+    return {
+        "appraiser": "Prepare and validate appraisal reports",
+        "developer": "Develop and diagnose UAD software",
+        "qa_staff": "Test UAD software",
+        "amc_administrator": "Manage an AMC roster and sponsorships",
+        "lender_administrator": "Manage a lender roster and sponsorships",
+        "appraisal_reviewer": "Review assigned appraisal results",
+        "billing_administrator": "Manage customer purchases and invoices",
+        "customer_support": "Investigate customer account issues",
+        "financial_operator": "Reconcile transactions and handle refunds",
+        "validation_operator": "Investigate overdue validation cycles",
+        "access_administrator": "Administer approved access assignments",
+        "auditor": "Inspect authorized audit records read-only",
+    }
+
+
 class CustomerAccountRole(StrEnum):
     """Customer-account roles established by implemented business rules."""
 

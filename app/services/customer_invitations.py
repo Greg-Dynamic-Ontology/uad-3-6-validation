@@ -41,7 +41,7 @@ import secrets
 from urllib.parse import quote
 from uuid import uuid4
 
-from app.services.customer_accounts import _validated_account_information
+from app.services.customer_accounts import CustomerAccountRole, _validated_account_information
 
 
 @dataclass(frozen=True)
@@ -810,7 +810,7 @@ def register_customer_without_offer(
             return signup
         granted = 0
         if evidence:
-            _save_verification(db, signup.customer_account_id, evidence, now)
+            _save_verification(db, signup.customer_account_id, evidence, now, user_id=signup.user_account_id)
             granted = _grant_verified_license(db, signup.customer_account_id, offer, now)
         else:
             db.execute(
@@ -831,7 +831,7 @@ def register_customer_without_offer(
                               grant_lot_id=lot_id)
 
 
-def _save_verification(db, account_id, evidence, now):
+def _save_verification(db, account_id, evidence, now, *, user_id):
     number, state, reference = evidence
     inserted = db.execute(
         """INSERT INTO appraiser_verifications
@@ -842,6 +842,17 @@ def _save_verification(db, account_id, evidence, now):
     )
     if inserted.rowcount != 1:
         raise CustomerInvitationActivationDenied()
+
+    # Solo onboarding already granted owner. Complete the verified owner's
+    # roles atomically with the license, without reactivating revoked grants.
+    roles = (CustomerAccountRole.BILLING_ADMINISTRATOR, CustomerAccountRole.VALIDATOR,
+             CustomerAccountRole.REVIEWER)
+    db.executemany(
+        """INSERT INTO entry_memberships(customer_account_id, user_account_id, role, active)
+           VALUES (?, ?, ?, 1)
+           ON CONFLICT(customer_account_id, user_account_id, role) DO NOTHING""",
+        [(account_id, user_id, role.value) for role in roles],
+    )
 
 
 def _requires_registration_review(db, account_id):
@@ -1112,7 +1123,7 @@ def confirm_appraiser_registration(store, *, owner, registry, review, now, offer
         if already_confirmed(db):
             return 0
         _initialize(db)
-        _save_verification(db, account_id, evidence, now)
+        _save_verification(db, account_id, evidence, now, user_id=owner["user_id"])
         granted = _grant_verified_license(db, account_id, offer, now)
         db.execute("DELETE FROM pending_appraiser_checks WHERE customer_account_id=?", (account_id,))
         return granted
@@ -1129,7 +1140,7 @@ def retry_appraiser_verification(store, *, identity_id, account_id, registry, no
         if _pending_owner(db, identity_id, account_id) != original:
             raise CustomerInvitationActivationDenied()
         _initialize(db)
-        _save_verification(db, account_id, evidence, now)
+        _save_verification(db, account_id, evidence, now, user_id=original[0])
         granted = _grant_verified_license(db, account_id, offer, now)
         db.execute("DELETE FROM pending_appraiser_checks WHERE customer_account_id=?", (account_id,))
         return granted

@@ -159,7 +159,14 @@ def test_it_85_r1_s3_keep_signup_recoverable(tmp_path, monkeypatch, outage):
         assert retry.status_code == 200
         assert queries and all(q == (number, state) for q in queries)
 
-    assert account_snapshot(path) == before, "Retry replaced or duplicated signup records"
+    after = account_snapshot(path)
+    assert after[:2] + after[3:] == before[:2] + before[3:]
+    owner = (account_id, person["user_account_id"], "owner", 1)
+    assert before[2] == [owner]
+    assert sorted(after[2]) == sorted([owner] + [
+        (account_id, person["user_account_id"], role, 1)
+        for role in ("billing administrator", "validator", "reviewer")
+    ])
     verified = CycleStore().store.appraiser_verification_for_account(account_id)
     assert verified and verified["verified"] is True
     assert verified.get("status") != "pending"

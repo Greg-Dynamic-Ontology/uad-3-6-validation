@@ -31,6 +31,39 @@ INTERACTIVE_FILES = {
 }
 
 
+def review_focused_coverage(*, inventory, outcomes, candidate_revision, results_revision, manual_evidence):
+    """Compare required pytest node IDs (including parameters) with final outcomes.
+
+    The caller supplies a separately collected inventory grouped by scenario.
+    This review covers focused automation only. Manual notes never satisfy a case.
+    """
+    errors = []
+    if not candidate_revision or not candidate_revision.strip() or results_revision != candidate_revision:
+        errors.append("Missing or mismatched candidate revision.")
+    if not inventory:
+        errors.append("No required scenarios supplied.")
+
+    blocking = {}
+    for scenario, nodeids in inventory.items():
+        if not scenario or not nodeids:
+            errors.append(f"Missing scenario ID or required cases for {scenario!r}.")
+            continue
+        for nodeid in nodeids:
+            status = outcomes.get(nodeid, "missing")
+            if status != "passed":
+                blocking.setdefault(scenario, {})[nodeid] = status
+
+    return {
+        "accepted": not errors and not blocking,
+        "candidate_revision": candidate_revision,
+        "results_revision": results_revision,
+        "errors": errors,
+        "blocking_cases": blocking,
+        "automated_results": dict(outcomes),
+        "manual_evidence": list(manual_evidence),
+    }
+
+
 def source_fingerprint():
     # Only Python test/support files and pytest configuration; never secrets.
     paths = sorted((ROOT / "tests").rglob("*.py"))
@@ -203,6 +236,150 @@ def load_manifest():
     return document
 
 
+def review_phase_1_evidence():
+    """Review the saved run without starting a phase or changing its evidence."""
+    try:
+        document = load_manifest()
+    except (OSError, ValueError) as exc:
+        return {"can_proceed_to_phase_2": False, "run_id": None, "errors": [str(exc)]}
+    return _review_phase_1(document)
+
+
+def _review_phase_1(document):
+    # load_manifest has already checked started and finished IDs against the selection.
+    run_id = document["run_id"]
+    plan = document["plan"]
+    result = document["results"].get("1", {})
+    errors = []
+    if not run_id.strip() or not plan["phase1"]:
+        errors.append("Missing run ID or empty Phase 1 selection.")
+    if not result.get("complete") or result.get("exit_code") != 0:
+        errors.append("The manifest lacks a successful, complete Phase 1 result.")
+
+    try:
+        lines = (ROOT / "regression-phase-1.log").read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeError):
+        errors.append("Phase 1 log is missing or unreadable.")
+    else:
+        expected = (
+            ("Run ", f"Run {run_id}: {len(plan['eligible'])} eligible tests"),
+            ("Phase 1:", f"Phase 1: {len(plan['phase1'])}; Phase 2: {len(plan['phase2'])}; "
+                         "overlap: 0; omitted eligible tests: 0"),
+            ("Phase 1 finished all selected tests:",
+             "Phase 1 finished all selected tests: True; pytest exit code: 0"),
+        )
+        errors.extend(_log_errors(lines, expected, 1))
+    return {"can_proceed_to_phase_2": not errors, "run_id": run_id, "errors": errors}
+
+
+def _log_errors(lines, expected, phase):
+    errors = []
+    previous = -1
+    for prefix, required in expected:
+        matches = [(i, line) for i, line in enumerate(lines) if line.startswith(prefix)]
+        if len(matches) != 1 or matches[0][1] != required or matches[0][0] <= previous:
+            errors.append(f"Missing, conflicting or out-of-order Phase {phase} log evidence: {required}")
+        else:
+            previous = matches[0][0]
+    return errors
+
+
+def review_phase_2_evidence(*, phase_1_plan, phase_1_revision, candidate_revision,
+                            two_credits_replenished, combined_exit_code):
+    """Review saved evidence against the retained Phase 1 baseline and operator inputs."""
+    try:
+        document = load_manifest()
+    except (OSError, ValueError) as exc:
+        return {"accepted": False, "run_id": None, "errors": [str(exc)]}
+
+    errors = _review_phase_1(document)["errors"]
+    run_id = document["run_id"]
+    plan = document["plan"]
+    if not phase_1_revision or not phase_1_revision.strip() or candidate_revision != phase_1_revision:
+        errors.append("Missing or changed candidate revision.")
+    if plan != phase_1_plan:
+        errors.append("The test selection or source fingerprint changed since Phase 1.")
+    if two_credits_replenished is not True:
+        errors.append("Replenishment of two development credits was not confirmed.")
+    if type(combined_exit_code) is not int or combined_exit_code != 0:
+        errors.append("The combined batch exit code must be recorded and zero.")
+
+    errors.extend(_phase_2_errors(document))
+    return {"accepted": not errors, "run_id": run_id, "errors": errors}
+
+
+def _phase_2_errors(document, *, require_exact=False):
+    errors = []
+    run_id = document["run_id"]
+    plan = document["plan"]
+    result = document["results"].get("2", {})
+    count = len(plan["phase2"])
+    if not count or not result.get("complete") or result.get("exit_code") != 0:
+        errors.append("The manifest lacks a successful, complete Phase 2 result.")
+    # A checkpoint prompt alone does not prove that the operator confirmed it.
+    if result.get("outcomes") != {"call:passed": count}:
+        errors.append("Every interactive test must have a passing outcome.")
+
+    try:
+        lines = (ROOT / "regression-phase-2.log").read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeError):
+        errors.append("Phase 2 log is missing or unreadable.")
+    else:
+        # The runner captures IT-75 prompts but does not echo the operator's input.
+        for index, line in enumerate(lines):
+            if "Type SESSION IDENTIFIED (or anything else to stop):" in line:
+                lines[index] = "SESSION IDENTIFIED"
+            elif "Type SESSION ENDED (or anything else to fail):" in line:
+                lines[index] = "SESSION ENDED"
+        first = len(plan["phase1"])
+        expected = (
+            ("Run ", f"Run {run_id}: {len(plan['eligible'])} eligible tests"),
+            ("Phase 1:", f"Phase 1: {first}; Phase 2: {count}; overlap: 0; omitted eligible tests: 0"),
+            ("Executing Phase ", f"Executing Phase 2: {count}; deferred to other phase: {first}"),
+            ("SESSION IDENTIFIED", "SESSION IDENTIFIED"),
+            ("SESSION ENDED", "SESSION ENDED"),
+            ("Phase 2 finished all selected tests:",
+             "Phase 2 finished all selected tests: True; pytest exit code: 0"),
+        )
+        if require_exact:
+            expected += (("Combined execution covers every eligible test exactly once:",
+                          "Combined execution covers every eligible test exactly once: True"),)
+        expected += (
+            ("Phase 1 exit code:", "Phase 1 exit code: 0; Phase 2 exit code: 0"),
+        )
+        errors.extend(_log_errors(lines, expected, 2))
+    return errors
+
+
+def review_combined_coverage():
+    """Check both logs and the exact partition of the saved eligible test IDs."""
+    try:
+        document = load_manifest()
+    except (OSError, ValueError) as exc:
+        return {"accepted": False, "run_id": None, "errors": [str(exc)]}
+
+    errors = _review_phase_1(document)["errors"]
+    errors.extend(_phase_2_errors(document, require_exact=True))
+    plan = document["plan"]
+    eligible = set(plan["eligible"])
+    if not eligible or "" in eligible or len(eligible) != len(plan["eligible"]):
+        errors.append("The eligible inventory must contain unique, nonempty test IDs.")
+
+    # load_manifest compares both started and finished multisets to each completed
+    # phase's selection. Verify that the selections themselves are exact, too.
+    first, second = plan["phase1"], plan["phase2"]
+    if set(first).intersection(second):
+        errors.append("A test was selected in both phases.")
+    selected = Counter(first + second)
+    if any(count > 1 for count in selected.values()):
+        errors.append("A selected test ID occurs more than once.")
+    if eligible - selected.keys():
+        errors.append("Eligible tests were omitted from the phase selections.")
+    if selected.keys() - eligible:
+        errors.append("A phase selected tests outside the eligible inventory.")
+    return {"accepted": not errors, "run_id": document["run_id"], "errors": errors}
+
+
 def worker(phase):
     import pytest
 
@@ -259,6 +436,9 @@ def worker(phase):
                     raise pytest.UsageError("Phase 1 did not finish every selected test. Resolve interruption and rerun Phase 1.")
                 if result.get("exit_code") != 0:
                     raise pytest.UsageError("IS-1: Phase 1 must be GREEN before interactive regression. Fix failures and start a new Phase 1 run.")
+                review = _review_phase_1(self.document)
+                if not review["can_proceed_to_phase_2"]:
+                    raise pytest.UsageError(" ".join(review["errors"]))
                 if "2" in self.document["results"]:
                     raise pytest.UsageError("Phase 2 already ran or started for this manifest. Start a new Phase 1 run to avoid duplicate execution.")
             selected_ids = set(plan[f"phase{phase}"])

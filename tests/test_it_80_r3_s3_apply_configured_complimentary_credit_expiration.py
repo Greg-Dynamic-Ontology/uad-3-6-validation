@@ -19,7 +19,6 @@ from app.adapters.customer_validation_store import CustomerValidationStore
 from app.api import customer_validation_entry as entry
 from app.services import account_cycle_validation as cycles
 from app.services import customer_invitations as onboarding
-from app.services.customer_accounts import CustomerAccountRole
 
 
 @pytest.mark.parametrize("offset", [0, 1, None], ids=["at-cutoff", "after-cutoff", "never"])
@@ -71,12 +70,9 @@ def test_it_80_r3_s3_apply_configured_complimentary_credit_expiration(
     )
     assert signup.granted_credits == 7 and signup.grant_lot_id
     account, user = signup.customer_account_id, signup.user_account_id
-    # Supply verified phone and independent permissions only in the disposable store.
+    # Verified solo signup grants billing and validation roles. Only simulate phone verification.
     with store.connection() as db:
         db.execute("UPDATE entry_users SET phone_verified=1 WHERE user_account_id=?", (user,))
-        for role in (CustomerAccountRole.BILLING_ADMINISTRATOR, CustomerAccountRole.VALIDATOR):
-            db.execute("INSERT INTO entry_memberships VALUES (?, ?, ?, 1)",
-                       (account, user, role.value))
     monkeypatch.setattr(entry, "_verified_identity", lambda request: {"id": identity.identity_id})
 
     def history():

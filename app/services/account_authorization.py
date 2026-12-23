@@ -37,6 +37,7 @@ class CustomerAccountActivity(StrEnum):
     SUBMIT_REPORT_FOR_NEW_VALIDATION_CYCLE = (
         "submit report for new validation cycle"
     )
+    REQUEST_ACCOUNT_CLOSURE = "request account closure"
     CLOSE_CUSTOMER_ACCOUNT = "close customer account"
     CREATE_VALIDATION_CYCLE = "create validation cycle"
     MODIFY_REPORTS = "modify reports"
@@ -76,6 +77,7 @@ class AccountAuditHistory(Protocol):
 
 _ALLOWED_ACTIVITIES = {
     CustomerAccountRole.OWNER: {
+        CustomerAccountActivity.REQUEST_ACCOUNT_CLOSURE,
         CustomerAccountActivity.MANAGE_MEMBERSHIP_AND_ACCOUNT_CLOSURE,
     },
     CustomerAccountRole.BILLING_ADMINISTRATOR: {
@@ -125,6 +127,7 @@ _CLOSED_ACCOUNT_BLOCKED_ACTIVITIES = frozenset({
     CustomerAccountActivity.SUBMIT_REPORT_FOR_NEW_VALIDATION_CYCLE,
     CustomerAccountActivity.CREATE_VALIDATION_CYCLE,
     CustomerAccountActivity.MANAGE_MEMBERSHIP_AND_ACCOUNT_CLOSURE,
+    CustomerAccountActivity.REQUEST_ACCOUNT_CLOSURE,
     CustomerAccountActivity.CLOSE_CUSTOMER_ACCOUNT,
     CustomerAccountActivity.MODIFY_REPORTS,
     CustomerAccountActivity.MODIFY_FINDINGS,

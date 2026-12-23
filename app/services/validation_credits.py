@@ -174,11 +174,24 @@ def refundable_value_cents(
     return total
 
 
+def _is_individual_refund(db, account_id):
+    # Account type survives persona changes and predates explicit assignments.
+    for table in ("customer_signup_accounts", "customer_invitation_activations",
+                  "customer_signup_grants"):
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                      (table,)).fetchone() and db.execute(
+            f"SELECT 1 FROM {table} WHERE customer_account_id=? AND account_type='solo'",
+            (account_id,),
+        ).fetchone():
+            return True
+    return False
+
+
 def request_credit_refund(
     *, store, customer_account_id: str, actor_id: str, purchase_id: str,
     lot_id: str, quantity: int, idempotency_key: str, provider,
 ) -> dict:
-    """Reserve purchased units before dispatch. Only verified evidence settles them."""
+    """Queue individual requests for review. Reserve units only before dispatch."""
     if type(quantity) is not int or quantity <= 0 or not idempotency_key.strip():
         raise ValueError("A positive refund quantity and request key are required")
     request = dict(customer_account_id=customer_account_id, actor_id=actor_id,
@@ -248,13 +261,21 @@ def request_credit_refund(
         )
         if amount <= 0:
             raise ValueError("No captured value to refund")
-        held = dict(**request, payment_id=payment, issuance_event_id=issuance[0],
-                    amount_cents=amount, currency="USD", status="held",
-                    held_at=datetime.now(timezone.utc).isoformat())
+        record = dict(**request, payment_id=payment, issuance_event_id=issuance[0],
+                      amount_cents=amount, currency="USD")
         for field in ("merchant_account_id", "merchant_environment"):
-            held[field] = purchase.get(field)
-            if getattr(provider, field, held[field]) != held[field]:
+            record[field] = purchase.get(field)
+            if getattr(provider, field, record[field]) != record[field]:
                 raise ValueError("Refund provider does not match originating merchant")
+        timestamp = datetime.now(timezone.utc).isoformat()
+        if _is_individual_refund(db, customer_account_id):
+            # Review is not a reservation. Recheck eligibility before any future hold.
+            pending = dict(**record, status="pending_review", requested_at=timestamp)
+            db.execute("INSERT INTO credit_refunds(account_id, request_key, document) VALUES(?,?,?)",
+                       (customer_account_id, idempotency_key, json.dumps(pending)))
+            return pending
+
+        held = dict(**record, status="held", held_at=timestamp)
         db.execute("UPDATE cv_credit_lots SET remaining=remaining-? WHERE lot_id=?",
                    (quantity, lot_id))
         db.execute("INSERT INTO credit_refunds(account_id, request_key, document) VALUES(?,?,?)",

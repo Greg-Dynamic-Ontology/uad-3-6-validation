@@ -337,6 +337,10 @@ class CycleStore:
                     cycle_id TEXT NOT NULL REFERENCES cv_cycles(cycle_id),
                     run_id TEXT NOT NULL UNIQUE,
                     document TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS cv_result_reviewers (
+                    result_id TEXT NOT NULL REFERENCES cv_results(result_id) ON DELETE CASCADE,
+                    user_account_id TEXT NOT NULL REFERENCES entry_users(user_account_id),
+                    PRIMARY KEY (result_id, user_account_id));
                 CREATE TABLE IF NOT EXISTS cv_events (
                     event_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     cycle_id TEXT NOT NULL REFERENCES cv_cycles(cycle_id),
@@ -395,7 +399,7 @@ class CycleStore:
         with self.store.connection() as db:
             return account_credit_balance(db, account_id).available
 
-    def detail(self, cycle_id, account_id):
+    def detail(self, cycle_id, account_id, *, reviewer_id=None):
         with self.store.connection() as db:
             if not db.execute(
                 "SELECT 1 FROM sqlite_master "
@@ -420,6 +424,17 @@ class CycleStore:
                 return None
 
             cycle = json.loads(row[0])
+            if reviewer_id is not None:
+                # Check the current result in the same snapshot as the account and cycle.
+                if not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cv_result_reviewers'"
+                ).fetchone() or not db.execute(
+                    """SELECT 1 FROM cv_result_reviewers rr
+                       JOIN cv_results r ON r.result_id=rr.result_id
+                       WHERE rr.user_account_id=? AND r.cycle_id=? AND r.result_id=?""",
+                    (reviewer_id, cycle_id, cycle.get("current_validation_result_id")),
+                ).fetchone():
+                    return None
             submissions = [
                 json.loads(row[0])
                 for row in db.execute(
@@ -854,6 +869,15 @@ def list_unresolved_attempts(*, store, account_id, started_before, operator_id, 
         ]
 
 
+def _audit_scheduled_recovery(db, account_id):
+    """Audit the service separately from the original customer's credit history."""
+    db.execute(
+        """INSERT INTO entry_audit (event_type, customer_account_id, actor_id)
+           VALUES ('validation_attempt_recovered', ?, 'service:scheduled_recovery')""",
+        (account_id,),
+    )
+
+
 def recover_abandoned_attempt(*, store, account_id, attempt_id, confirm_abandoned):
     """Resolve a stopped worker, restoring a credit only for a paid initial attempt."""
     # Worker liveness checks must not hold SQLite's write lock.
@@ -882,6 +906,7 @@ def recover_abandoned_attempt(*, store, account_id, attempt_id, confirm_abandone
             attempt = json.loads(covered[0])
             _fail_attempt(db, attempt, "Validation worker stopped before producing a result.",
                           cancel_cycle=covered[1] == "pending")
+            _audit_scheduled_recovery(db, account_id)
             return "failed"
 
         row = db.execute("""
@@ -934,12 +959,13 @@ def recover_abandoned_attempt(*, store, account_id, attempt_id, confirm_abandone
         db.execute("INSERT INTO cv_pending_outcomes(account_id,request_key,attempt_id,document) VALUES (?,?,?,?)",
                    (account_id, request_key, attempt_id, encoded(outcome)))
         _finish_validation(db, account_id, request_key, cycle_id, actor_id)
+        _audit_scheduled_recovery(db, account_id)
         return "restored"
 
 
 def submit_new_cycle(
     *, account_id, actor_id, package_name, content, request_key, entitlement_id=None,
-    clarifies_request_key=None, roster_membership_id=None,
+    clarifies_request_key=None, roster_membership_id=None, target_cycle_id=None,
     pending_policy=None, pending_key=None, resume_id=None, reauthorize=None,
 ):
     """Commit acceptance, execute validation, and retain its actual outcome."""
@@ -955,6 +981,10 @@ def submit_new_cycle(
         request_digest = sha256(
             package_name.encode() + b"\0" + content
         ).hexdigest()
+    if target_cycle_id is not None:
+        if any(v is not None for v in (resume_id, entitlement_id, roster_membership_id, clarifies_request_key)):
+            raise ValueError("Cannot override the target cycle's billing context.")
+        request_digest = sha256(encoded(["resubmit", target_cycle_id, request_digest]).encode()).hexdigest()
     if entitlement_id is not None:
         request_digest = sha256(encoded([entitlement_id, request_digest]).encode()).hexdigest()
     if clarifies_request_key is not None:
@@ -970,6 +1000,20 @@ def submit_new_cycle(
         db.execute("BEGIN IMMEDIATE")
         if resume_id is not None:
             reauthorize(db)
+        if target_cycle_id is not None:
+            # Bind the allowance and original sponsor under the same lock as acceptance.
+            target = db.execute(
+                """SELECT c.entitlement_id, r.document
+                   FROM cv_entitled_cycles c
+                   JOIN account_validation_cycles a ON a.validation_cycle_id=c.cycle_id
+                   JOIN cv_results r ON r.cycle_id=c.cycle_id
+                   WHERE c.cycle_id=? AND a.customer_account_id=?
+                   ORDER BY r.rowid LIMIT 1""", (target_cycle_id, account_id),
+            ).fetchone()
+            if not target:
+                raise ValueError("No matching validation cycle for this account.")
+            entitlement_id = target["entitlement_id"]
+            roster_membership_id = json.loads(target["document"]).get("roster_membership_id")
         # Serialize acceptance with termination, including a change after the HTTP check.
         if roster_membership_id is not None and not store.store.active_membership_for_validation(
             db, roster_membership_id, account_id
@@ -1068,6 +1112,10 @@ def submit_new_cycle(
                 )
                 db.commit()
                 raise
+            if target_cycle_id is not None and (
+                not correction or correction.validation_cycle_id != target_cycle_id
+            ):
+                raise ValueError("The specified cycle must be open for correction.")
             if correction:
                 cycle_id = correction.validation_cycle_id
         else:

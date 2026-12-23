@@ -108,6 +108,15 @@ async def resume_pending(request: Request, pending_id: str, customer_account_id:
 
 @router.post("/validation-cycles", status_code=201)
 async def create_account_cycle(request: Request, customer_account_id: str):
+    return await _submit_report(request, customer_account_id)
+
+
+@router.post("/validation-cycles/{validation_cycle_id}/resubmit", status_code=201)
+async def resubmit_account_cycle(request: Request, customer_account_id: str, validation_cycle_id: str):
+    return await _submit_report(request, customer_account_id, validation_cycle_id)
+
+
+async def _submit_report(request, customer_account_id, target_cycle_id=None):
     # Authenticate before parsing client identities or touching storage.
     context = _authorized(request, customer_account_id)
     origin = request.headers.get("origin")
@@ -140,6 +149,10 @@ async def create_account_cycle(request: Request, customer_account_id: str):
             "default configuration.",
         )
 
+    if target_cycle_id is not None and any(value is not None for value in (
+        payload.entitlement_id, payload.clarifies_request_key, payload.roster_membership_id,
+    )):
+        raise HTTPException(409, "A correction must use the existing cycle's allowance and sponsor.")
     membership_id = payload.roster_membership_id
     if membership_id is not None:
         store = CycleStore().store
@@ -163,6 +176,7 @@ async def create_account_cycle(request: Request, customer_account_id: str):
                 **retention,
                 account_id=customer_account_id,
                 entitlement_id=payload.entitlement_id,
+                **({"target_cycle_id": target_cycle_id} if target_cycle_id is not None else {}),
                 **({"roster_membership_id": membership_id} if membership_id is not None else {}),
                 clarifies_request_key=payload.clarifies_request_key,
                 actor_id=context["user_account_id"],
@@ -248,9 +262,11 @@ def retrieve_recorded_run(request: Request, run_id: str):
     return get_validation_run(run_id)
 
 
-def result_page(request, customer_account_id, cycle_id):
-    context = _authorized(request, customer_account_id)
-    saved = CycleStore().detail(cycle_id, customer_account_id)
+def result_page(context, customer_account_id, cycle_id, *, review_only=False):
+    saved = CycleStore().detail(
+        cycle_id, customer_account_id,
+        reviewer_id=context["user_account_id"] if review_only else None,
+    )
     if saved is None:
         raise HTTPException(
             404, "Validation cycle not found in this account."
@@ -333,7 +349,7 @@ def result_page(request, customer_account_id, cycle_id):
         f'<li>{e(submission["package_name"])}</li>'
         for submission in saved["submissions"]
     )
-    destination = "/validation/?" + urlencode(
+    destination = "/" if review_only else "/validation/?" + urlencode(
         {"customer_account_id": customer_account_id}
     )
 
@@ -355,7 +371,7 @@ def result_page(request, customer_account_id, cycle_id):
 <ul>{packages}</ul>
 {content}
 </section>
-<p><a href="{e(destination)}">Account validation</a></p>
+<p><a href="{e(destination)}">{"Home" if review_only else "Account validation"}</a></p>
 </main>
 </body>
 </html>''',

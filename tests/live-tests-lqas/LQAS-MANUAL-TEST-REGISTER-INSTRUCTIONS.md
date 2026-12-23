@@ -38,6 +38,7 @@ The links below are relative to this instructions file. Each filename matches th
 | IT-66R2S2 | Close a new cycle when the first actionable result passes | [lqas_it_66_r2_s2_close_new_cycle_on_first_passing_result.md](lqas_it_66_r2_s2_close_new_cycle_on_first_passing_result.md) |
 | IT-75R1S1 | Open the signed-out return page without authentication | [lqas_it_75_r1_s1_open_signed_out_return_page_without_authentication.md](lqas_it_75_r1_s1_open_signed_out_return_page_without_authentication.md) |
 | IT-75R1S2 | Configure the WorkOS sign-out destination | [lqas_it_75_r1_s2_configure_workos_sign_out_destination.md](lqas_it_75_r1_s2_configure_workos_sign_out_destination.md) |
+| IT-98R1-R7 | Verify live Stripe integration | [lqas_it_98_live_stripe_integration.md](lqas_it_98_live_stripe_integration.md) |
 
 The feature identifies the submission scenario as **IT-66BR2S1**; its existing script filename uses `it_66_r2_s1`. These identify the same scenario and occupy one register row.
 

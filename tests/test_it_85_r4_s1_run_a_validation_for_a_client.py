@@ -117,8 +117,10 @@ def test_it_85_r4_s1_run_a_validation_for_a_client(tmp_path, monkeypatch):
         with cycles.store.connection() as db:
             assert db.execute("UPDATE entry_users SET phone_verified=1 WHERE user_account_id=?",
                               (actor,)).rowcount == 1
-            db.execute("INSERT INTO entry_memberships VALUES (?, ?, 'validator', 1)",
-                       (appraiser, actor))
+            assert db.execute(
+                "SELECT 1 FROM entry_memberships WHERE customer_account_id=? AND user_account_id=? "
+                "AND role='validator' AND active=1", (appraiser, actor),
+            ).fetchone()
             # Supply both possible payers so this scenario stays independent of R5.
             db.execute("INSERT INTO cv_credit_lots VALUES (?, ?, ?, ?)",
                        ("lender-lot", lender, "synthetic-lender-credit", 2))

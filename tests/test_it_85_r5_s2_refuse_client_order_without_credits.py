@@ -118,8 +118,10 @@ def test_it_85_r5_s2_refuse_client_order_without_credits(tmp_path, monkeypatch):
         with cycles.store.connection() as db:
             assert db.execute("UPDATE entry_users SET phone_verified=1 WHERE user_account_id=?",
                               (actor,)).rowcount == 1
-            db.execute("INSERT INTO entry_memberships VALUES (?, ?, 'validator', 1)",
-                       (appraiser, actor))
+            assert db.execute(
+                "SELECT 1 FROM entry_memberships WHERE customer_account_id=? AND user_account_id=? "
+                "AND role='validator' AND active=1", (appraiser, actor),
+            ).fetchone()
             db.executemany("INSERT INTO cv_credit_lots VALUES (?, ?, ?, ?)", [
                 ("amc-lot", other, "synthetic-amc-credit", 3),
             ])

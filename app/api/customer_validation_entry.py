@@ -134,6 +134,409 @@ def _verified_identity(request: Request):
     return main._authenticated_workos_user(request, workos)
 
 
+def require_account_permission(request: Request, *, customer_account_id: str, permission: str) -> str:
+    """Return the authenticated local actor after checking the scoped grant."""
+    identity = _verified_identity(request)
+    headers = {"Cache-Control": "no-store"}
+    if not identity or not identity.get("id"):
+        raise HTTPException(401, "Sign in to continue.", headers=headers)
+
+    environment = os.getenv("UAD_DEPLOYMENT_ENVIRONMENT", "local").strip().lower()
+    denied = HTTPException(403, "Permission denied.", headers=headers)
+    if (identity.get("email_verified") is not True
+            or environment not in {"local", "development", "test", "staging", "production"}
+            or not permission.strip() or ":" in permission):
+        raise denied
+
+    # Never infer an administrative grant from a persona or customer role.
+    with CustomerValidationStore().connection() as db:
+        grant = db.execute(
+            """SELECT u.user_account_id FROM account_permission_grants g
+               JOIN entry_users u ON u.user_account_id=g.user_account_id
+               JOIN entry_accounts a ON a.customer_account_id=g.customer_account_id
+               WHERE u.workos_user_id=? AND g.customer_account_id=?
+                 AND g.permission=? AND g.active=1 AND a.active=1
+                 AND (? != 'manage_access' OR EXISTS (
+                     SELECT 1 FROM persona_assignments p
+                     WHERE p.user_account_id=g.user_account_id AND p.scope=g.customer_account_id
+                       AND p.persona_code='access_administrator' AND p.active=1
+                 ))""",
+            (identity["id"], customer_account_id, f"{environment}:{permission}", permission),
+        ).fetchone()
+    if grant is None:
+        raise denied
+    return grant["user_account_id"]
+
+
+class AccountActionCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    customer_account_id: str = Field(min_length=1)
+    action: str = Field(min_length=1)
+    validation_cycle_id: str | None = Field(default=None, min_length=1)
+    case_id: str | None = Field(default=None, min_length=1, pattern=r"^[^:]+$")
+    validation_attempt_id: str | None = Field(default=None, min_length=1, pattern=r"^[^:]+$")
+    target_user_id: str | None = Field(default=None, min_length=1)
+    audit_id: str | None = Field(default=None, min_length=1, pattern=r"^[^:]+$")
+
+
+_AUDITOR_ACTIONS = frozenset({
+    "inspect_access_changes",
+    "inspect_transaction_history",
+    "inspect_recovery_evidence",
+    "compare_sqlite_with_derived_rdf",
+    "document_audit_exception",
+    "refer_audit_exception",
+})
+
+
+_ACCESS_ADMIN_ACTIONS = frozenset({
+    "assign_approved_persona",
+    "revoke_approved_persona",
+    "grant_approved_permission",
+    "revoke_approved_permission",
+    "inspect_effective_assignments",
+    "investigate_access_discrepancies",
+    "record_authorized_access_change",
+})
+
+
+def _can_manage_account_member(identity_id: str, payload: AccountActionCheck) -> bool:
+    """Check delegation and the other member's account in the same SQLite snapshot."""
+    environment = os.getenv("UAD_DEPLOYMENT_ENVIRONMENT", "local").strip().lower()
+    if environment not in {"local", "development", "test", "staging", "production"}:
+        return False
+    with CustomerValidationStore().connection() as db:
+        return db.execute(
+            """SELECT 1 FROM entry_users u
+               JOIN persona_assignments p ON p.user_account_id=u.user_account_id
+               JOIN entry_accounts a ON a.customer_account_id=p.scope
+               JOIN account_permission_grants g ON g.user_account_id=u.user_account_id
+                   AND g.customer_account_id=a.customer_account_id
+               JOIN entry_memberships target ON target.customer_account_id=a.customer_account_id
+               WHERE u.workos_user_id=? AND u.phone_verified=1
+                 AND a.customer_account_id=? AND a.active=1
+                 AND p.persona_code='access_administrator' AND p.active=1
+                 AND g.permission=? AND g.active=1
+                 AND target.user_account_id=? AND target.active=1
+                 AND target.user_account_id<>u.user_account_id""",
+            (identity_id, payload.customer_account_id, f"{environment}:manage_access", payload.target_user_id),
+        ).fetchone() is not None
+
+
+_VALIDATION_RECOVERY_ACTIONS = frozenset({
+    "inspect_overdue_attempt",
+    "check_worker_activity",
+    "recover_committed_result",
+    "recover_confirmed_abandonment",
+    "refer_payment_discrepancy",
+})
+
+
+def _can_access_recovery_attempt(identity_id: str, payload: AccountActionCheck) -> bool:
+    """Authorize an assigned attempt. IT-96 checks recovery eligibility at execution."""
+    environment = os.getenv("UAD_DEPLOYMENT_ENVIRONMENT", "local").strip().lower()
+    if environment not in {"local", "development", "test", "staging", "production"}:
+        return False
+    permission = f"{environment}:attempt:{payload.validation_attempt_id}:validation_recovery"
+    with CustomerValidationStore().connection() as db:
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cv_attempts'"
+        ).fetchone():
+            return False
+        return db.execute(
+            """SELECT 1 FROM entry_users u
+               JOIN persona_assignments p ON p.user_account_id=u.user_account_id
+               JOIN entry_accounts a ON a.customer_account_id=p.scope
+               JOIN account_permission_grants g ON g.user_account_id=u.user_account_id
+                   AND g.customer_account_id=a.customer_account_id
+               JOIN account_validation_cycles c ON c.customer_account_id=a.customer_account_id
+               JOIN cv_attempts t ON t.cycle_id=c.validation_cycle_id
+               WHERE u.workos_user_id=? AND u.phone_verified=1
+                 AND a.customer_account_id=? AND a.active=1
+                 AND p.persona_code='validation_operator' AND p.active=1
+                 AND t.attempt_id=? AND g.permission=? AND g.active=1""",
+            (identity_id, payload.customer_account_id, payload.validation_attempt_id, permission),
+        ).fetchone() is not None
+
+
+# Execution still checks refund eligibility, credit holds and provider evidence.
+_FINANCIAL_CASE_GRANTS = {
+    "reconcile_purchase": "financial_reconciliation",
+    "reconcile_credit_entry": "financial_reconciliation",
+    "inspect_provider_transaction": "financial_reconciliation",
+    "approve_eligible_refund": "refund_approval",
+    "initiate_eligible_refund_with_hold": "refund_approval",
+    "investigate_uncertain_provider_response": "provider_recovery",
+    "apply_verified_refund_result_once": "provider_recovery",
+    "review_financial_recovery_exception": "provider_recovery",
+}
+
+_SUPPORT_CASE_ACTIONS = frozenset({
+    "check_account_status",
+    "read_onboarding_requirements",
+    "check_verification_status",
+    "check_transaction_status",
+    "check_validation_status",
+    "refer_billing_discrepancy",
+    "refer_interrupted_cycle",
+})
+
+_CURRENT_REVIEW_ACTIONS = {"read_report", "inspect_findings"}
+_HISTORY_REVIEW_ACTIONS = {"compare_cycle_results", "identify_validation_history_issues"}
+
+
+def _can_review_cycle(identity_id: str, payload: AccountActionCheck) -> bool:
+    """Check the current assignment and coverage of any requested history together."""
+    with CustomerValidationStore().connection() as db:
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cv_result_reviewers'"
+        ).fetchone():
+            return False
+        coverage = db.execute(
+            """SELECT count(*), count(rr.result_id)
+               FROM entry_users u
+               JOIN entry_memberships m ON m.user_account_id=u.user_account_id
+               JOIN entry_accounts a ON a.customer_account_id=m.customer_account_id
+               JOIN persona_assignments p ON p.user_account_id=u.user_account_id AND p.scope=a.customer_account_id
+               JOIN account_validation_cycles v ON v.customer_account_id=a.customer_account_id
+               JOIN cv_cycles c ON c.cycle_id=v.validation_cycle_id
+               JOIN cv_results r ON r.cycle_id=c.cycle_id
+               LEFT JOIN cv_result_reviewers rr ON rr.result_id=r.result_id AND rr.user_account_id=u.user_account_id
+               WHERE u.workos_user_id=? AND u.phone_verified=1
+                 AND a.customer_account_id=? AND a.active=1 AND c.cycle_id=?
+                 AND p.persona_code='appraisal_reviewer' AND p.active=1
+                 AND m.role=? AND m.active=1
+               HAVING max(rr.result_id=json_extract(c.document, '$.current_validation_result_id'))=1""",
+            (identity_id, payload.customer_account_id, payload.validation_cycle_id, CustomerAccountRole.REVIEWER.value),
+        ).fetchone()
+    if coverage is None:
+        return False
+    total, assigned = coverage
+    return payload.action in _CURRENT_REVIEW_ACTIONS or total == assigned
+
+
+_DEVELOPER_ACTIONS = frozenset({
+    "run_development_tests",
+    "debug_reproduced_defect",
+    "read_redacted_diagnostics",
+    "simulate_payment_failure",
+    "simulate_validation_failure",
+})
+
+_QA_ACTIONS = frozenset({
+    "run_acceptance_tests",
+    "run_regression_tests",
+    "test_role_boundaries_with_fixtures",
+    "test_sponsored_billing_with_fixtures",
+    "record_defect",
+    "verify_fix",
+})
+
+_ORGANIZATION_PERMISSIONS = {
+    "add_verified_appraiser": "manage_roster",
+    "end_membership_preserving_history": "manage_roster",
+    "sponsor_order": "manage_sponsorship",
+}
+_AMC = "amc_administrator"
+_LENDER = "lender_administrator"
+_BILLING = "billing_administrator"
+_BILLING_ROLE = CustomerAccountRole.BILLING_ADMINISTRATOR.value
+
+# Each action requires both an eligible persona and the independent account role.
+_ORGANIZATION_ROLES = {
+    "inspect_assigned_validation_history": (CustomerAccountRole.REVIEWER.value, (_LENDER,)),
+    "view_transactions": (_BILLING_ROLE, (_LENDER,)),
+    "review_assigned_result": (CustomerAccountRole.REVIEWER.value, (_AMC,)),
+    "purchase_credits": (_BILLING_ROLE, (_AMC, _LENDER, _BILLING)),
+    "read_invoice": (_BILLING_ROLE, (_AMC, _BILLING)),
+    "read_credit_balance": (_BILLING_ROLE, (_BILLING,)),
+    "inspect_credit_ledger": (_BILLING_ROLE, (_BILLING,)),
+    "inspect_purchases": (_BILLING_ROLE, (_BILLING,)),
+    "check_payments": (_BILLING_ROLE, (_BILLING,)),
+    "check_refund_status": (_BILLING_ROLE, (_BILLING,)),
+    "trace_charge": (_BILLING_ROLE, (_BILLING,)),
+}
+
+
+@router.post("/account/permissions/check")
+def check_account_action(request: Request, payload: AccountActionCheck):
+    """Check the requested action and scope. Execution must still authorize the specific resource."""
+    require_same_origin_payment_request(request)
+    headers = {"Cache-Control": "no-store"}
+    identity = _verified_identity(request)
+    if not identity or not identity.get("id"):
+        raise HTTPException(401, "Sign in to continue.", headers=headers)
+    denied = HTTPException(403, "Permission denied.", headers=headers)
+    if identity.get("email_verified") is not True:
+        raise denied
+    scopes = (payload.audit_id, payload.target_user_id, payload.case_id,
+              payload.validation_cycle_id, payload.validation_attempt_id)
+    if sum(scope is not None for scope in scopes) > 1:
+        raise denied
+    if payload.target_user_id is not None:
+        if payload.action not in _ACCESS_ADMIN_ACTIONS:
+            raise denied
+        if not _can_manage_account_member(identity["id"], payload):
+            raise denied
+        return JSONResponse(content={"allowed": True}, headers=headers)
+    if payload.validation_attempt_id is not None:
+        if payload.action not in _VALIDATION_RECOVERY_ACTIONS:
+            raise denied
+        if not _can_access_recovery_attempt(identity["id"], payload):
+            raise denied
+        return JSONResponse(content={"allowed": True}, headers=headers)
+    if payload.validation_cycle_id is not None:
+        if payload.action not in _CURRENT_REVIEW_ACTIONS | _HISTORY_REVIEW_ACTIONS:
+            raise denied
+        if not _can_review_cycle(identity["id"], payload):
+            raise denied
+        return JSONResponse(content={"allowed": True}, headers=headers)
+
+    permission = _ORGANIZATION_PERMISSIONS.get(payload.action)
+    if payload.audit_id is not None or payload.case_id is not None:
+        environment = os.getenv("UAD_DEPLOYMENT_ENVIRONMENT", "local").strip().lower()
+        if environment not in {"local", "development", "test", "staging", "production"}:
+            raise denied
+        if payload.audit_id is not None:
+            if payload.action not in _AUDITOR_ACTIONS:
+                raise denied
+            permission = f"{environment}:audit:{payload.audit_id}:read_evidence"
+            role, personas = None, ("auditor",)
+        elif payload.action in _SUPPORT_CASE_ACTIONS:
+            grant, persona = payload.action, "customer_support"
+        elif payload.action in _FINANCIAL_CASE_GRANTS:
+            grant, persona = _FINANCIAL_CASE_GRANTS[payload.action], "financial_operator"
+        else:
+            raise denied
+        if payload.case_id is not None:
+            permission = f"{environment}:case:{payload.case_id}:{grant}"
+            role, personas = None, (persona,)
+    elif permission:
+        role, personas = None, (_AMC, _LENDER)
+    elif payload.action in _DEVELOPER_ACTIONS:
+        # Only the server selects the environment. Customer roles cannot substitute for a grant.
+        if os.getenv("UAD_DEPLOYMENT_ENVIRONMENT", "").strip().lower() != "development":
+            raise denied
+        permission = f"development:{payload.action}"
+        role, personas = None, ("developer",)
+    elif payload.action in _QA_ACTIONS:
+        environment = os.getenv("UAD_DEPLOYMENT_ENVIRONMENT", "").strip().lower()
+        if environment not in {"test", "staging"}:
+            raise denied
+        permission = f"{environment}:{payload.action}"
+        role, personas = None, ("qa_staff",)
+    elif payload.action in _ORGANIZATION_ROLES:
+        role, personas = _ORGANIZATION_ROLES[payload.action]
+    else:
+        raise denied
+
+    # Read the assignment and its independent grant in one SQLite snapshot.
+    with CustomerValidationStore().connection() as db:
+        allowed = db.execute(
+            """SELECT 1 FROM entry_users u
+               JOIN persona_assignments p ON p.user_account_id=u.user_account_id
+               JOIN entry_accounts a ON a.customer_account_id=p.scope
+               WHERE u.workos_user_id=? AND u.phone_verified=1
+                 AND a.customer_account_id=? AND a.active=1
+                 AND p.active=1 AND p.persona_code IN (SELECT value FROM json_each(?))
+                 AND (EXISTS (
+                     SELECT 1 FROM account_permission_grants g
+                     WHERE g.user_account_id=u.user_account_id AND g.customer_account_id=a.customer_account_id
+                       AND g.permission=? AND g.active=1
+                 ) OR EXISTS (
+                     SELECT 1 FROM entry_memberships m
+                     WHERE m.user_account_id=u.user_account_id AND m.customer_account_id=a.customer_account_id
+                       AND m.role=? AND m.active=1
+                 ))""",
+            (identity["id"], payload.customer_account_id, json.dumps(personas), permission, role),
+        ).fetchone()
+    if allowed is None:
+        raise denied
+    return JSONResponse(content={"allowed": True}, headers=headers)
+
+
+class AccountPermissionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    customer_account_id: str = Field(min_length=1)
+    target_user_id: str = Field(min_length=1)
+    permission: str = Field(min_length=1)
+
+
+@router.post("/account/permissions")
+def request_account_permission(request: Request, payload: AccountPermissionRequest):
+    require_same_origin_payment_request(request)
+    actor_id = require_account_permission(
+        request, customer_account_id=payload.customer_account_id, permission="manage_access",
+    )
+    if payload.target_user_id == actor_id:
+        # Commit the audit before raising HTTPException so the denial survives rollback.
+        with CustomerValidationStore().connection() as db:
+            db.execute(
+                """INSERT INTO entry_audit (event_type, customer_account_id, actor_id)
+                   VALUES ('self_escalation_denied', ?, ?)""",
+                (payload.customer_account_id, actor_id),
+            )
+    # Managing access alone does not authorize delegating arbitrary permissions.
+    raise HTTPException(403, "Permission denied.", headers={"Cache-Control": "no-store"})
+
+
+class AccountClosureRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    customer_account_id: str = Field(min_length=1)
+
+
+@router.post("/account/close")
+def check_account_closure(request: Request, payload: AccountClosureRequest):
+    context = _account_context(request)
+    headers = {"Cache-Control": "no-store"}
+    account_id = payload.customer_account_id
+    # Only active memberships in the requested account count. A roster link
+    # and ownership of the appraiser's own account confer no client authority.
+    if not any(
+        account["customer_account_id"] == account_id
+        and CustomerAccountRole.OWNER.value in account["roles"]
+        for account in context["accounts"]
+    ):
+        raise HTTPException(403, "Account closure is not permitted.", headers=headers)
+    # An account ID alone cannot satisfy the lifecycle service's prerequisites.
+    raise HTTPException(
+        409, "Closure requires explicit owner confirmation and an outstanding obligations check.",
+        headers=headers,
+    )
+
+
+class AccountInvitationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    customer_account_id: str = Field(min_length=1)
+    recipient_email: str = Field(min_length=1, max_length=254)
+
+
+@router.post("/account/invitations")
+def invite_account_member(request: Request, payload: AccountInvitationRequest):
+    identity = _verified_identity(request)
+    if not identity or not identity.get("id"):
+        raise HTTPException(401, "Sign in to invite a member.")
+    if identity.get("email_verified") is not True:
+        raise HTTPException(403, "Verify your sign-in email first.")
+    if (request.headers.getlist("origin") != [str(request.base_url).rstrip("/")]
+            or request.headers.getlist("sec-fetch-site") not in ([], ["same-origin"])):
+        raise HTTPException(403, "Invitations require a same-origin request.")
+
+    try:
+        invitation_id, created = CustomerValidationStore().invite_account_member(
+            identity_id=identity["id"], owner_email=identity.get("email") or "",
+            account_id=payload.customer_account_id, recipient_email=payload.recipient_email,
+        )
+    except PermissionError:
+        raise HTTPException(403, "You cannot invite members to this account.") from None
+    except ValueError:
+        raise HTTPException(422, "Provide a valid email address for another person.") from None
+    return JSONResponse(
+        {"invitation_id": invitation_id, "status": "pending"},
+        status_code=201 if created else 200, headers={"Cache-Control": "no-store"},
+    )
+
+
 class RosterAddition(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
 
@@ -192,7 +595,7 @@ def get_client_roster(request: Request, client_account_id: str):
     if not client_account_id.strip() or len(request.query_params.getlist("client_account_id")) != 1:
         raise HTTPException(400, "Specify one client account.", headers=headers)
     try:
-        rows = CustomerValidationStore().active_roster_for_owner(
+        rows = CustomerValidationStore().active_roster_for_viewer(
             identity_id=str(identity["id"]), client_account_id=client_account_id,
         )
     except PermissionError:
@@ -942,10 +1345,17 @@ def account_validation_page(request: Request, customer_account_id: str | None = 
                 httponly=True, samesite="lax",
             )
         return response
-    account = _selected_account(context, customer_account_id)
     if validation_cycle_id:
         from app.api.account_validation_cycles import result_page
-        return result_page(request, customer_account_id, validation_cycle_id)
+        account = next((a for a in context["accounts"]
+                        if a["customer_account_id"] == customer_account_id), None)
+        if account and account["can_validate"]:
+            return result_page(context, customer_account_id, validation_cycle_id)
+        if (account and context["operating_mode"] != OperatingMode.DEMO.value
+                and CustomerAccountRole.REVIEWER.value in account["roles"]):
+            return result_page(context, customer_account_id, validation_cycle_id, review_only=True)
+        raise HTTPException(403, "Review access is required for this account.")
+    account = _selected_account(context, customer_account_id)
     from app.services import account_cycle_validation as cycles, pending_submissions
 
     # Read funding and pending metadata from the same snapshot.
@@ -1079,7 +1489,12 @@ _CREDIT_PACKAGES = (
 
 
 def _can_purchase_credits(context, account, customer_account_id):
-    """Share the existing billing policy with the account warning."""
+    return _can_access_billing(
+        context, account, customer_account_id, CustomerAccountActivity.PURCHASE_VALIDATION_CREDITS,
+    )
+
+
+def _can_access_billing(context, account, customer_account_id, activity):
     return not (
         account is None
         or context["operating_mode"] != OperatingMode.STANDARD.value
@@ -1092,7 +1507,7 @@ def _can_purchase_credits(context, account, customer_account_id):
                     active=True,
                 ),
                 customer_account_id,
-                CustomerAccountActivity.PURCHASE_VALIDATION_CREDITS,
+                activity,
             ).result is AuthorizationResult.ALLOWED
             for role in account["roles"]
         )
@@ -1133,6 +1548,29 @@ def _billing_account(request: Request, customer_account_id: str):
         )
 
     return context, account
+
+
+@router.get("/account/invoices/{invoice_id}")
+def get_account_invoice(request: Request, invoice_id: str, customer_account_id: str):
+    headers = {"Cache-Control": "private, no-store"}
+    context = _account_context(request)
+    account = next((a for a in context["accounts"]
+                    if a["customer_account_id"] == customer_account_id), None)
+    if not _can_access_billing(
+        context, account, customer_account_id,
+        CustomerAccountActivity.VIEW_PAYMENT_REFUND_AND_INVOICE_HISTORY,
+    ):
+        raise HTTPException(403, "Invoice access denied.", headers=headers)
+
+    with CustomerValidationStore().connection() as db:
+        invoice = db.execute(
+            """SELECT invoice_id, customer_account_id, amount_cents, currency
+               FROM account_invoices WHERE customer_account_id=? AND invoice_id=?""",
+            (customer_account_id, invoice_id),
+        ).fetchone()
+    if invoice is None:
+        raise HTTPException(404, "Invoice not found.", headers=headers)
+    return JSONResponse(content=dict(invoice), headers=headers)
 
 
 def _credit_history_html(db, account_id, available):
@@ -1308,6 +1746,18 @@ _QUOTE_VALIDITY_SECONDS = int(os.environ.get("UAD_QUOTE_VALIDITY_SECONDS", "900"
 
 def _quote_now():
     return datetime.now(timezone.utc)
+
+
+@router.post("/credit-transfers", status_code=403)
+def deny_customer_credit_transfer(request: Request):
+    """Customer credits stay with the issuing account, even under common ownership."""
+    _account_context(request)
+    require_same_origin_payment_request(request)
+    # No customer role permits transfers. Do not look up either lot or destination.
+    raise HTTPException(
+        403, "Credits cannot be transferred between customer accounts.",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 class CreditQuoteRequest(BaseModel):
@@ -1931,7 +2381,7 @@ def start_credit_refund(request: Request, payload: CreditRefundRequest):
     except RefundDispatchUnconfirmed:
         return JSONResponse({"status": "unresolved"}, status_code=503, headers=headers)
     return JSONResponse({"status": refund["status"]}, headers=headers,
-                        status_code=202 if refund["status"] == "held" else 200)
+                        status_code=202 if refund["status"] in ("held", "pending_review") else 200)
 
 
 @router.get("/credit-refunds/{request_key}/confirmation")
