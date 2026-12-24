@@ -49,7 +49,8 @@ def require_same_origin_payment_request(request: Request) -> None:
     if site is not None and site.lower() not in {"same-origin", "none"}:
         reject()
 
-    expected = _origin(str(request.base_url).rstrip("/"))
+    # A mounted application path is not part of the browser origin.
+    expected = _origin(str(request.base_url.replace(path="")))
     if expected is None:
         reject()
 
@@ -69,5 +70,5 @@ def require_same_origin_payment_request(request: Request) -> None:
     # Fetch metadata alone is not a substitute for source verification.
     # Real UAD browser authentication uses this session cookie. Existing
     # isolated tests substitute identity without creating a browser session.
-    if main.SESSION_COOKIE_NAME in request.cookies or site is not None:
+    if main.session_cookie_name(request.scope.get("root_path", "")) in request.cookies or site is not None:
         reject()

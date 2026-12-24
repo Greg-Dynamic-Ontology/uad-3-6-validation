@@ -29,15 +29,18 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette._utils import get_route_path
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from pydantic import BaseModel, ConfigDict
 from workos import WorkOSClient
+from app.railway_storage import StorageBinding, startup_storage
 
 from app.api.routes import router
 from app.core.config import settings
 from app.services.user_accounts import UserAccount, create_user_account
 from app.api import customer_validation_entry
 from app.adapters.stripe_checkout import configured_checkout
+from app.core.service_credentials import load_storage_settings
 from app.api.customer_validation_entry import router as customer_validation_entry_router
 from app.core.service_credentials import credentials_for, load_service_credentials
 
@@ -50,6 +53,13 @@ ACTIVE_CONFIGURATION_FILE = (
 
 SESSION_COOKIE_NAME = "wos_session"
 ACCOUNT_SETUP_PATH = "/account/setup"
+
+
+def session_cookie_name(base: str) -> str:
+    """Use separate secure cookie names on the shared Railway origin."""
+    return {"/uad": "__Secure-uad-session", "/uad-qa": "__Secure-uad-qa-session"}.get(
+        base.rstrip("/"), SESSION_COOKIE_NAME
+    )
 
 
 class AccountSetupRequest(BaseModel):
@@ -102,7 +112,7 @@ def _graphdb_http_failure_category(status: int) -> str:
     return "unexpected response"
 
 
-def verify_graphdb_availability(configuration_file: Path) -> None:
+def verify_graphdb_availability(configuration_file: Path, *, storage: StorageBinding | None = None) -> None:
     """Verify the deployment's graph service within configured bounds, without exposing raw errors."""
     cfg = Namespace("https://dynamicontology.com/uad36/configuration#")
     try:
@@ -122,6 +132,8 @@ def verify_graphdb_availability(configuration_file: Path) -> None:
             "Set cfg:graphdbEndpoint in the startup configuration."
         )
     endpoint = str(endpoints[0]).rstrip("/")
+    if storage is not None:
+        storage.verify_endpoint(endpoint)
     try:
         parsed = urlsplit(endpoint)
         valid = (
@@ -266,7 +278,7 @@ def _protect_shared_process() -> None:
     deployment = os.getenv("UAD_DEPLOYMENT_ENVIRONMENT", "local").strip().lower()
     if deployment in {"local", "development", "test"}:
         return
-    if deployment not in {"staging", "production"}:
+    if deployment not in {"qa", "staging", "production"}:
         raise RuntimeError("Invalid UAD_DEPLOYMENT_ENVIRONMENT. Check the deployment settings.")
     if sys.platform != "linux":
         raise RuntimeError("Shared UAD deployments require Linux core dump protection.")
@@ -317,10 +329,15 @@ def _refresh_payout_arrangement(provider, destination):
 
 @asynccontextmanager
 async def application_lifespan(application: FastAPI):
-    shared = os.getenv("UAD_DEPLOYMENT_ENVIRONMENT", "local").strip().lower() in {"staging", "production"}
+    shared = os.getenv("UAD_DEPLOYMENT_ENVIRONMENT", "local").strip().lower() in {"qa", "staging", "production"}
+    storage = startup_storage(load_storage_settings())
     _protect_shared_process()
     with _active_credentials(application) as credentials:
-        verify_graphdb_availability(application.state.startup_configuration_file)
+        configuration = application.state.startup_configuration_file
+        if storage is None:
+            verify_graphdb_availability(configuration)
+        else:
+            verify_graphdb_availability(configuration, storage=storage)
         destination = os.getenv("UAD_PAYMENT_PAYOUT_DESTINATION_ID")
         if destination:
             await asyncio.to_thread(_refresh_payout_arrangement,
@@ -398,7 +415,12 @@ def _authenticated_workos_user(
     request: Request,
     workos: WorkOSClient,
 ) -> dict[str, object] | None:
-    sealed_session = request.cookies.get(SESSION_COOKIE_NAME)
+    base = customer_validation_entry.session_cookie_path(request)
+    if base != "/" and credentials_for(request).get("WORKOS_REDIRECT_URI") != (
+        f"https://dynamicontology.com{base}/auth/callback"
+    ):
+        return None
+    sealed_session = request.cookies.get(session_cookie_name(base))
     cookie_password = credentials_for(request).get("WORKOS_COOKIE_PASSWORD")
 
     if not sealed_session or not cookie_password:
@@ -414,6 +436,9 @@ def _authenticated_workos_user(
         return None
 
     if not getattr(authentication, "authenticated", False):
+        return None
+
+    if customer_validation_entry.session_ended(request, authentication):
         return None
 
     user = getattr(authentication, "user", None)
@@ -433,7 +458,7 @@ async def protect_validation_with_workos_session(
 ):
     if (
         request.method == "POST"
-        and request.url.path == "/validate/uad36"
+        and get_route_path(request.scope) == "/validate/uad36"
     ):
         client_id = credentials_for(request).get("WORKOS_CLIENT_ID")
         redirect_uri = credentials_for(request).get("WORKOS_REDIRECT_URI")
@@ -492,6 +517,9 @@ async def protect_validation_with_workos_session(
                 url=ACCOUNT_SETUP_PATH,
                 status_code=303,
             )
+
+        if request.scope.get("root_path", "").rstrip("/") in ("/uad", "/uad-qa"):
+            return customer_validation_entry.start_customer_sign_in(request)
 
         authorization_url = (
             workos.user_management.get_authorization_url(
@@ -816,12 +844,12 @@ def workos_authentication_callback(
         response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
     response.set_cookie(
-        key=SESSION_COOKIE_NAME,
+        key=session_cookie_name(request.scope.get("root_path", "")),
         value=sealed_session,
         httponly=True,
         secure=True,
         samesite="lax",
-        path="/",
+        path=customer_validation_entry.session_cookie_path(request),
     )
     return response
 
@@ -883,8 +911,25 @@ class SharedErrorMiddleware:
 app.add_middleware(SharedErrorMiddleware)
 app.include_router(customer_validation_entry_router)
 app.include_router(router)
+
+
+class UADSite(StaticFiles):
+    async def get_response(self, path, scope):
+        # Only adapt the trusted landing template. Preserve normal static file
+        # handling for local use, downloads, and every other resource.
+        if (scope.get("root_path") and path in (".", "index.html")
+                and scope["method"] in ("GET", "HEAD")):
+            from starlette.concurrency import run_in_threadpool
+
+            page = await run_in_threadpool((SITE_DIRECTORY / "index.html").read_text, encoding="utf-8")
+            for attribute in ("href", "src", "action", "data-demo-destination"):
+                page = page.replace(f'{attribute}="/', f'{attribute}="./')
+            return HTMLResponse(page.replace('fetch("/health"', 'fetch("./health"'))
+        return await super().get_response(path, scope)
+
+
 app.mount(
     "/",
-    StaticFiles(directory=SITE_DIRECTORY, html=True),
+    UADSite(directory=SITE_DIRECTORY, html=True),
     name="site",
 )

@@ -33,7 +33,7 @@ function resumeSignup(invitationId) {
         error.hidden = true;
         submit.disabled = true;
         try {
-            const endpoint = invitationId ? "/invitations/activate" : "/account/setup";
+            const endpoint = invitationId ? "./invitations/activate" : "./account/setup";
             if (invitationId) {
                 delete fields.account_type;
                 fields.invitation_id = invitationId;
@@ -72,7 +72,7 @@ function resumeSignup(invitationId) {
 async function loadCustomerAccount() {
     let context;
     try {
-        const response = await fetch("/account/context", {
+        const response = await fetch("./account/context", {
             credentials: "same-origin", headers: {Accept: "application/json"},
         });
         if (response.status === 401) return;
@@ -144,7 +144,7 @@ async function loadCustomerAccount() {
         const item = document.createElement("li");
         const link = document.createElement("a");
         link.textContent = account.label;
-        link.href = `/validation/?${new URLSearchParams({customer_account_id: account.customer_account_id})}`;
+        link.href = `./validation/?${new URLSearchParams({customer_account_id: account.customer_account_id})}`;
         item.append(link);
         links.append(item);
     }
@@ -152,7 +152,7 @@ async function loadCustomerAccount() {
         const action = document.getElementById("run-validation-action");
         action.dataset.demoConsentRequired = "false";
         action.href = accounts.length === 1
-            ? `/validation/?${new URLSearchParams({customer_account_id: accounts[0].customer_account_id})}`
+            ? `./validation/?${new URLSearchParams({customer_account_id: accounts[0].customer_account_id})}`
             : "#authenticated-account-entry";
     }
 }

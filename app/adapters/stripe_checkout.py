@@ -32,6 +32,17 @@ def configured_checkout(credentials):
     if credentials.get("UAD_PAYMENT_PROVIDER") != "stripe":
         return None, "UAD_PAYMENT_PROVIDER"
     environment = credentials.get(PAYMENT_ENVIRONMENT_SETTING)
+    if credentials.get("UAD_DEPLOYMENT_ENVIRONMENT", "").strip().lower() == "qa":
+        if environment != "sandbox":
+            return None, PAYMENT_ENVIRONMENT_SETTING
+        # Sandbox checkout uses inline prices. Only production binds catalog IDs.
+        prices = credentials.get("UAD_PAYMENT_PRICE_MAP", "").strip()
+        if prices:
+            try:
+                if json.loads(prices) != {}:
+                    return None, "UAD_PAYMENT_PRICE_MAP"
+            except ValueError:
+                return None, "UAD_PAYMENT_PRICE_MAP"
     adapter = {"sandbox": StripeSandboxCheckout, "production": StripeProductionCheckout}.get(environment)
     if adapter is None or adapter.live_access_blocked():
         return None, PAYMENT_ENVIRONMENT_SETTING

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from datetime import datetime
 import hashlib
 import os
 from pathlib import Path
@@ -245,7 +246,43 @@ def review_phase_1_evidence():
     return _review_phase_1(document)
 
 
-def _review_phase_1(document):
+def _required_pass_errors(lines, required, result):
+    """Match full pytest node IDs, including parameter values containing spaces."""
+    errors = []
+    passed = Counter()
+    by_file = {}
+    for node in required:
+        by_file.setdefault(node.partition("::")[0], []).append(node)
+    current = None
+    for line in lines:
+        if line.startswith("tests/") and "::" in line:
+            current = None
+            node, _, suffix = line.partition("::")
+            if not suffix:
+                continue
+            # Pytest may print a prompt or captured output before the verdict.
+            for candidate in by_file.get(node, ()):
+                if line.startswith(candidate) and line[len(candidate):len(candidate)+1] in ("", " "):
+                    current = candidate
+                    line = line[len(candidate):]
+                    break
+        if current:
+            tokens = line.split()
+            if any(status in tokens for status in ("SKIPPED", "FAILED", "ERROR", "XFAIL", "XPASS")):
+                errors.append(f"Required case did not pass: {current}")
+                current = None
+            elif "PASSED" in tokens:
+                passed[current] += 1
+                current = None
+    for node in sorted(required):
+        if passed[node] != 1:
+            errors.append(f"Expected exactly one Phase 1 pass for {node}")
+    if result.get("outcomes", {}).get("call:passed", 0) < len(required):
+        errors.append("Phase 1 manifest has too few passes for the required cases.")
+    return errors
+
+
+def _review_phase_1(document, *, required=()):
     # load_manifest has already checked started and finished IDs against the selection.
     run_id = document["run_id"]
     plan = document["plan"]
@@ -269,6 +306,8 @@ def _review_phase_1(document):
              "Phase 1 finished all selected tests: True; pytest exit code: 0"),
         )
         errors.extend(_log_errors(lines, expected, 1))
+        if required:
+            errors.extend(_required_pass_errors(lines, required, result))
     return {"can_proceed_to_phase_2": not errors, "run_id": run_id, "errors": errors}
 
 
@@ -295,7 +334,16 @@ def review_phase_2_evidence(*, phase_1_plan, phase_1_revision, candidate_revisio
     errors = _review_phase_1(document)["errors"]
     run_id = document["run_id"]
     plan = document["plan"]
-    if not phase_1_revision or not phase_1_revision.strip() or candidate_revision != phase_1_revision:
+    errors.extend(_baseline_errors(plan, phase_1_plan, phase_1_revision, candidate_revision,
+                                   two_credits_replenished, combined_exit_code))
+    errors.extend(_phase_2_errors(document))
+    return {"accepted": not errors, "run_id": run_id, "errors": errors}
+
+
+def _baseline_errors(plan, phase_1_plan, phase_1_revision, candidate_revision,
+                     two_credits_replenished, combined_exit_code):
+    errors = []
+    if not isinstance(phase_1_revision, str) or not phase_1_revision.strip() or candidate_revision != phase_1_revision:
         errors.append("Missing or changed candidate revision.")
     if plan != phase_1_plan:
         errors.append("The test selection or source fingerprint changed since Phase 1.")
@@ -304,11 +352,10 @@ def review_phase_2_evidence(*, phase_1_plan, phase_1_revision, candidate_revisio
     if type(combined_exit_code) is not int or combined_exit_code != 0:
         errors.append("The combined batch exit code must be recorded and zero.")
 
-    errors.extend(_phase_2_errors(document))
-    return {"accepted": not errors, "run_id": run_id, "errors": errors}
+    return errors
 
 
-def _phase_2_errors(document, *, require_exact=False):
+def _phase_2_errors(document, *, require_exact=False, require_passes=False):
     errors = []
     run_id = document["run_id"]
     plan = document["plan"]
@@ -325,6 +372,7 @@ def _phase_2_errors(document, *, require_exact=False):
     except (OSError, UnicodeError):
         errors.append("Phase 2 log is missing or unreadable.")
     else:
+        raw_lines = lines.copy()
         # The runner captures IT-75 prompts but does not echo the operator's input.
         for index, line in enumerate(lines):
             if "Type SESSION IDENTIFIED (or anything else to stop):" in line:
@@ -348,6 +396,21 @@ def _phase_2_errors(document, *, require_exact=False):
             ("Phase 1 exit code:", "Phase 1 exit code: 0; Phase 2 exit code: 0"),
         )
         errors.extend(_log_errors(lines, expected, 2))
+        if require_passes:
+            # Verbose pytest output can put PASSED after a multiline operator prompt.
+            observed = []
+            current = None
+            for line in raw_lines:
+                fields = line.split()
+                if not fields:
+                    continue
+                if fields[0].startswith("tests/") and "::" in fields[0]:
+                    current = fields[0]
+                if current and "PASSED" in fields:
+                    observed.append(current)
+                    current = None
+            if Counter(observed) != Counter(plan["phase2"]):
+                errors.append("Phase 2 log lacks exact interactive passing results.")
     return errors
 
 
@@ -358,8 +421,12 @@ def review_combined_coverage():
     except (OSError, ValueError) as exc:
         return {"accepted": False, "run_id": None, "errors": [str(exc)]}
 
-    errors = _review_phase_1(document)["errors"]
-    errors.extend(_phase_2_errors(document, require_exact=True))
+    return _combined_coverage(document)
+
+
+def _combined_coverage(document, *, require_passes=False, required=()):
+    errors = _review_phase_1(document, required=required)["errors"]
+    errors.extend(_phase_2_errors(document, require_exact=True, require_passes=require_passes))
     plan = document["plan"]
     eligible = set(plan["eligible"])
     if not eligible or "" in eligible or len(eligible) != len(plan["eligible"]):
@@ -378,6 +445,53 @@ def review_combined_coverage():
     if selected.keys() - eligible:
         errors.append("A phase selected tests outside the eligible inventory.")
     return {"accepted": not errors, "run_id": document["run_id"], "errors": errors}
+
+
+def review_precommit_regression(*, phase_1_plan, phase_1_revision, candidate_revision,
+                                phase_1_finished, phase_2_started, expected_run_id,
+                                combined_exit_code, two_credits_replenished, required_phase_1=None):
+    """Read saved evidence once per review. Batch times and revision come from the reviewer."""
+    decision = dict(accepted=False, fresh_phase_1_required=True, candidate_revision=candidate_revision,
+                    run_id=None, passed_interactive=[], errors=[])
+    errors = decision["errors"]
+    try:
+        document = load_manifest()
+    except (OSError, ValueError) as exc:
+        errors.append(str(exc))
+        return decision
+
+    decision["run_id"] = document["run_id"]
+    plan = document["plan"]
+    # Default to the IT-99 acceptance suite. Other reviews can supply their
+    # own independently collected focused inventory, including missing cases.
+    required = (set(required_phase_1) if required_phase_1 is not None else
+                {node for node in plan["phase1"] if node.startswith("tests/test_it_99_")})
+    if not required or not required.issubset(plan["phase1"]):
+        errors.append("Required acceptance inventory is empty or missing from Phase 1.")
+    errors.extend(_combined_coverage(document, require_passes=True, required=required)["errors"])
+    errors.extend(_baseline_errors(plan, phase_1_plan, phase_1_revision, candidate_revision,
+                                   two_credits_replenished, combined_exit_code))
+    if expected_run_id != document["run_id"]:
+        errors.append("Run ID differs from the retained Phase 1 record.")
+    if (not all(isinstance(t, datetime) and t.utcoffset() is not None
+                for t in (phase_1_finished, phase_2_started))
+            or phase_1_finished >= phase_2_started):
+        errors.append("Phase 1 must finish before Phase 2 starts.")
+
+    # Exact coverage already proves one start and finish per selected node.
+    # Also require the interactive files in the right phase and individual passes.
+    def files(nodes):
+        return {node.partition("::")[0] for node in nodes}
+
+    if files(plan["phase2"]) != INTERACTIVE_FILES or files(plan["phase1"]) & INTERACTIVE_FILES:
+        errors.append("The required hosted journey must run in Phase 2.")
+    if errors:
+        return decision
+
+    decision["passed_interactive"] = list(plan["phase2"])
+    decision["fresh_phase_1_required"] = False
+    decision["accepted"] = True
+    return decision
 
 
 def worker(phase):

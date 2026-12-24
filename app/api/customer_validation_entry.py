@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 import json
+import hashlib
 import secrets
 import time
 from uuid import uuid4
@@ -86,6 +87,7 @@ def signed_out_return_page(request: Request):
         "This is the public return page for UAD sign-out. "
         "Opening this page alone does not confirm that sign-out completed."
     )
+    base = request.scope.get("root_path", "").rstrip("/")
     return HTMLResponse(
         f"""<!doctype html>
 <html lang="en">
@@ -93,7 +95,7 @@ def signed_out_return_page(request: Request):
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>UAD â€” Sign-out return page</title>
-<link rel="stylesheet" href="/assets/css/site.css">
+<link rel="stylesheet" href="{base}/assets/css/site.css">
 </head>
 <body>
 <main class="content-section">
@@ -101,8 +103,8 @@ def signed_out_return_page(request: Request):
 <h2>Sign-out return page</h2>
 <p>{message}</p>
 <nav aria-label="Public navigation">
-<p><a href="/login">Sign in</a></p>
-<p><a href="/">Home</a></p>
+<p><a href="{base}/login">Sign in</a></p>
+<p><a href="{base}/">Home</a></p>
 </nav>
 </main>
 </body>
@@ -123,7 +125,7 @@ class _StandardModePolicy:
 def _verified_identity(request: Request):
     from app import main
 
-    if not request.cookies.get(main.SESSION_COOKIE_NAME):
+    if not request.cookies.get(main.session_cookie_name(session_cookie_path(request))):
         return None
     required = ("WORKOS_API_KEY", "WORKOS_CLIENT_ID", "WORKOS_COOKIE_PASSWORD")
     if any(not credentials_for(request).get(name, "").strip() for name in required):
@@ -430,6 +432,12 @@ def check_account_action(request: Request, payload: AccountActionCheck):
     else:
         raise denied
 
+    if not _has_scoped_access(identity["id"], payload.customer_account_id, personas, permission, role):
+        raise denied
+    return JSONResponse(content={"allowed": True}, headers=headers)
+
+
+def _has_scoped_access(identity_id, scope, personas, permission, role=None) -> bool:
     # Read the assignment and its independent grant in one SQLite snapshot.
     with CustomerValidationStore().connection() as db:
         allowed = db.execute(
@@ -448,11 +456,41 @@ def check_account_action(request: Request, payload: AccountActionCheck):
                      WHERE m.user_account_id=u.user_account_id AND m.customer_account_id=a.customer_account_id
                        AND m.role=? AND m.active=1
                  ))""",
-            (identity["id"], payload.customer_account_id, json.dumps(personas), permission, role),
+            (identity_id, scope, json.dumps(personas), permission, role),
         ).fetchone()
-    if allowed is None:
-        raise denied
-    return JSONResponse(content={"allowed": True}, headers=headers)
+    return allowed is not None
+
+
+def _require_qa_workspace(request: Request) -> None:
+    headers = {"Cache-Control": "no-store"}
+    if os.getenv("UAD_DEPLOYMENT_ENVIRONMENT", "").strip().lower() != "qa":
+        raise HTTPException(403, "Permission denied.", headers=headers)
+    identity = _verified_identity(request)
+    if not identity or not identity.get("id"):
+        raise HTTPException(401, "Sign in to continue.", headers=headers)
+    if identity.get("email_verified") is not True or not _has_scoped_access(
+        identity["id"], "prepared-qa-fixtures", ("qa_staff", "developer"), "qa:access_workspace"
+    ):
+        raise HTTPException(403, "Permission denied.", headers=headers)
+
+
+@router.get("/workspace", response_class=HTMLResponse)
+def qa_workspace(request: Request):
+    _require_qa_workspace(request)
+    return HTMLResponse(
+        """<!doctype html><html lang="en"><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>QA workspace | UAD</title></head><body>
+        <main><h1>QA workspace</h1><p>Use only the approved test data.</p></main>
+        </body></html>""",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/api/workspace")
+def qa_workspace_context(request: Request):
+    _require_qa_workspace(request)
+    return JSONResponse({"environment": "qa"}, headers={"Cache-Control": "no-store"})
 
 
 class AccountPermissionRequest(BaseModel):
@@ -874,6 +912,9 @@ def registration_return(request: Request, cookie_password: str) -> str:
 
     states = request.query_params.getlist("state")
     cookie = request.cookies.get(_REGISTRATION_COOKIE)
+    base = request.scope.get("root_path", "").rstrip("/")
+    if base in ("/uad", "/uad-qa") and cookie is None:
+        return _consume_login(request, base)
     if cookie is None and not states:
         return "/"
     invalid = HTTPException(400, "Sign-in could not be confirmed. Please start again.")
@@ -941,7 +982,7 @@ def _registration_review(request, context, account_id, *, number=None, state=Non
 
     owner = {"identity_id": context["identity_id"], "account_id": account_id,
              "user_id": context["user_account_id"], "name": context["display_name"]}
-    session = request.cookies.get(main.SESSION_COOKIE_NAME)
+    session = request.cookies.get(main.session_cookie_name(session_cookie_path(request)))
     if not session:
         raise HTTPException(401, "Sign in to register.")
     binding = sha256(session.encode()).hexdigest()
@@ -1232,9 +1273,74 @@ button {{ margin-top:1.5rem; padding:.75rem 1.2rem; background:#11695e; color:wh
     )
 
 
+_LOGIN_COOKIE = "__Secure-uad-login"
+_LOGIN_TTL = 600
+
+
+def _login_context(request, base):
+    credentials = credentials_for(request)
+    callback = f"https://dynamicontology.com{base}/auth/callback"
+    if not credentials.get("WORKOS_CLIENT_ID") or credentials.get("WORKOS_REDIRECT_URI") != callback:
+        raise HTTPException(503, "Invalid sign-in callback configuration.")
+    return credentials["WORKOS_CLIENT_ID"], callback
+
+
+def _login_key(state, browser):
+    return hashlib.sha256(f"{state}:{browser}".encode()).hexdigest()
+
+
+def _deployment_login(request, base):
+    import re
+
+    values = request.query_params.getlist("return_to")
+    destination = values[0] if values else base + "/"
+    path = destination.partition("?")[0]
+    if (len(values) > 1 or len(destination) > 2048 or not path.startswith(base + "/")
+            or not re.fullmatch(r"/[A-Za-z0-9_./-]+", path)
+            or any(part in (".", "..") for part in path.split("/"))
+            or not destination.isprintable() or "#" in destination):
+        raise HTTPException(400, "Invalid sign-in destination.")
+    state = secrets.token_urlsafe(32)
+    browser = secrets.token_urlsafe(32)
+    client, callback = _login_context(request, base)
+    response = _hosted_sign_in(request, state=state)
+    now = int(time.time())
+    with CustomerValidationStore().connection() as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS hosted_login_returns (
+            token TEXT PRIMARY KEY, client TEXT NOT NULL, callback TEXT NOT NULL,
+            destination TEXT NOT NULL, expires INTEGER NOT NULL)""")
+        db.execute("DELETE FROM hosted_login_returns WHERE expires <= ?", (now,))
+        db.execute("INSERT INTO hosted_login_returns VALUES (?, ?, ?, ?, ?)",
+                   (_login_key(state, browser), client, callback, destination, now + _LOGIN_TTL))
+    response.set_cookie(_LOGIN_COOKIE, browser, path=base, secure=True, httponly=True,
+                        samesite="lax", max_age=_LOGIN_TTL)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _consume_login(request, base):
+    client, callback = _login_context(request, base)
+    states = request.query_params.getlist("state")
+    browser = request.cookies.get(_LOGIN_COOKIE)
+    invalid = HTTPException(400, "Sign-in could not be confirmed. Please start again.")
+    if not browser or len(states) != 1 or len(states[0]) != 43:
+        raise invalid
+    with CustomerValidationStore().connection() as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hosted_login_returns'").fetchone():
+            raise invalid
+        row = db.execute("""DELETE FROM hosted_login_returns
+            WHERE token=? AND client=? AND callback=? AND expires > ?
+            RETURNING destination""",
+            (_login_key(states[0], browser), client, callback, int(time.time()))).fetchone()
+    if row is None:
+        raise invalid
+    return row[0]
+
+
 @router.get("/login")
 def start_customer_sign_in(request: Request):
-    response = _hosted_sign_in(request)
+    base = request.scope.get("root_path", "").rstrip("/")
+    response = _deployment_login(request, base) if base in ("/uad", "/uad-qa") else _hosted_sign_in(request)
     if _REGISTRATION_COOKIE in request.cookies:
         clear_registration_return(response)
     return response
@@ -1300,7 +1406,7 @@ def account_validation_page(request: Request, customer_account_id: str | None = 
         page_path = main.SITE_DIRECTORY / "validation" / "index.html"
         client_id = credentials_for(request).get("WORKOS_CLIENT_ID")
         redirect_uri = credentials_for(request).get("WORKOS_REDIRECT_URI")
-        if (request.cookies.get(main.SESSION_COOKIE_NAME) and client_id and redirect_uri
+        if (request.cookies.get(main.session_cookie_name(session_cookie_path(request))) and client_id and redirect_uri
                 and credentials_for(request).get("WORKOS_API_KEY") and credentials_for(request).get("WORKOS_COOKIE_PASSWORD")):
             workos = main.WorkOSClient(
                 api_key=credentials_for(request).get("WORKOS_API_KEY"), client_id=client_id,
@@ -1339,9 +1445,9 @@ def account_validation_page(request: Request, customer_account_id: str | None = 
 <p><a href="/login">Sign in</a></p>
 <p><a href="/">Home</a></p>
 </main></body></html>''', status_code=401, headers={"Cache-Control": "no-store"})
-        if request.cookies.get(main.SESSION_COOKIE_NAME):
+        if request.cookies.get(main.session_cookie_name(session_cookie_path(request))):
             response.delete_cookie(
-                main.SESSION_COOKIE_NAME, path="/", secure=True,
+                main.session_cookie_name(session_cookie_path(request)), path=session_cookie_path(request), secure=True,
                 httponly=True, samesite="lax",
             )
         return response
@@ -1395,12 +1501,13 @@ def account_validation_page(request: Request, customer_account_id: str | None = 
     )
     validation_disabled = '' if available_credits else 'disabled'
     query = urlencode({"customer_account_id": customer_account_id})
+    base = request.scope.get("root_path", "").rstrip("/")
     return HTMLResponse(f'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Account report validation</title><link rel="stylesheet" href="/assets/css/site.css"></head>
+<title>Account report validation</title><link rel="stylesheet" href="{base}/assets/css/site.css"></head>
 <body><main class="content-section">
 <h1>Account report validation</h1>
-<form method="post" action="/logout"><button type="submit">Sign out</button></form>
+<form method="post" action="{base}/logout"><button type="submit">Sign out</button></form>
 <p id="authenticated-user" data-user-account-id="{escape(context['user_account_id'])}">
 Signed in as {escape(context['display_name'])}</p>
 <p id="selected-customer-account" data-customer-account-id="{escape(customer_account_id)}">
@@ -1417,8 +1524,8 @@ New validation cycle</button>
 <p>Available validation credits: {available_credits}</p>
 <button type="button" id="submit-new-cycle" {validation_disabled}>Validate Appraisal</button>
 <p id="submission-status" role="status"></p></section>
-<p><a href="/validation-cycles?{escape(query)}">View recorded validation cycles</a></p>
-<p><a href="/">Home</a></p>
+<p><a href="{base}/validation-cycles?{escape(query)}">View recorded validation cycles</a></p>
+<p><a href="{base}/">Home</a></p>
 </main><script>
 for (const button of document.querySelectorAll('[data-confirm-resume]')) {{
   button.addEventListener('click', async () => {{
@@ -1427,7 +1534,7 @@ for (const button of document.querySelectorAll('[data-confirm-resume]')) {{
     button.disabled = true;
     status.textContent = 'Validating the retained report.';
     try {{
-      const url = '/pending-submissions/' + encodeURIComponent(button.dataset.confirmResume)
+      const url = '{base}/pending-submissions/' + encodeURIComponent(button.dataset.confirmResume)
         + '/resume?customer_account_id=' + encodeURIComponent(account);
       const response = await fetch(url, {{
         method: 'POST', headers: {{'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID()}},
@@ -1438,7 +1545,7 @@ for (const button of document.querySelectorAll('[data-confirm-resume]')) {{
         status.textContent = result.detail || 'Check cycle history before retrying.';
         return;
       }}
-      window.location.assign('/validation/?customer_account_id=' + encodeURIComponent(account)
+      window.location.assign('{base}/validation/?customer_account_id=' + encodeURIComponent(account)
         + '&validation_cycle_id=' + encodeURIComponent(result.validation_cycle_id));
     }} catch {{
       status.textContent = 'Check cycle history before retrying.';
@@ -1457,13 +1564,13 @@ document.getElementById('submit-new-cycle').addEventListener('click', async (eve
   status.textContent = 'Validating the reportâ€¦';
   try {{
     const account = document.getElementById('selected-customer-account').dataset.customerAccountId;
-    const response = await fetch('/validation-cycles?customer_account_id=' + encodeURIComponent(account), {{
+    const response = await fetch('{base}/validation-cycles?customer_account_id=' + encodeURIComponent(account), {{
       method: 'POST', headers: {{'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID()}},
       body: JSON.stringify({{customer_account_id: account, package_name: file.name, xml_text: await file.text()}})
     }});
     const result = await response.json();
     if (!response.ok) throw new Error(result.detail || 'Validation could not complete.');
-    window.location.assign('/validation/?customer_account_id=' + encodeURIComponent(account)
+    window.location.assign('{base}/validation/?customer_account_id=' + encodeURIComponent(account)
       + '&validation_cycle_id=' + encodeURIComponent(result.validation_cycle_id));
   }} catch (error) {{
     status.textContent = error.message;
@@ -1665,9 +1772,20 @@ def _credit_history_html(db, account_id, available):
     )
 
 
+def _qa_checkout_page(request: Request) -> bool:
+    return (session_cookie_path(request) == "/uad-qa"
+            and os.getenv("UAD_DEPLOYMENT_ENVIRONMENT", "").strip().lower() == "qa")
+
+
 @router.get("/credit-packages", response_class=HTMLResponse)
 def credit_package_catalog(request: Request, customer_account_id: str):
     """Display approved package terms to an authorized account billing user."""
+    return_notice = ""
+    if _qa_checkout_page(request) and request.query_params.get("checkout") in {"success", "cancel"}:
+        return_notice = (
+            "<p role='status'>This sandbox transaction was simulated. "
+            "No real payment was taken.</p>"
+        )
     context, account = _billing_account(request, customer_account_id)
     from app.services.account_cycle_validation import account_credit_balance
 
@@ -1715,7 +1833,7 @@ def credit_package_catalog(request: Request, customer_account_id: str):
 <title>Validation credit packages â€” UAD</title>
 <link rel="stylesheet" href="/assets/css/site.css"></head>
 <body><main class="content-section">
-<h1>Validation credit packages</h1>
+<h1>Validation credit packages</h1>{return_notice}
 <p>Customer account: {escape(account['label'])}</p>
 <section aria-labelledby="credit-balance-heading">
 <h2 id="credit-balance-heading">Current credit balance</h2>
@@ -1838,6 +1956,58 @@ def get_credit_quote(request: Request, quote_id: str, customer_account_id: str):
         quote = _stored_quote(db, quote_id, customer_account_id)
     # Reading a historical quote never reprices, accepts, or extends it.
     return _quote_response(quote)
+
+
+@router.get("/credit-quotes/{quote_id}/confirm", response_class=HTMLResponse)
+def confirm_credit_quote(request: Request, quote_id: str, customer_account_id: str):
+    _billing_account(request, customer_account_id)
+    with CustomerValidationStore().connection() as db:
+        _initialize_quotes(db)
+        quote = _stored_quote(db, quote_id, customer_account_id)
+    cents = quote["price_cents"]
+    action = ""
+    if _qa_checkout_page(request):
+        action = """
+<button type="button" id="sandbox-checkout">Accept quote and continue to sandbox checkout</button>
+<p role="alert" id="checkout-error"></p>
+<script>
+const button = document.getElementById("sandbox-checkout");
+button.addEventListener("click", async () => {
+    button.disabled = true;
+    const error = document.getElementById("checkout-error");
+    error.textContent = "";
+    try {
+        const headers = {"Content-Type": "application/json"};
+        const account = new URLSearchParams(location.search).get("customer_account_id");
+        const accepted = await fetch("./accept", {
+            method: "POST", headers, redirect: "error",
+            body: JSON.stringify({customer_account_id: account})
+        });
+        if (!accepted.ok) throw new Error();
+        const quote = await accepted.json();
+        const checkout = await fetch("../../credit-checkouts", {
+            method: "POST", redirect: "error",
+            headers: {...headers, "Idempotency-Key": "qa-checkout-" + quote.quote_id},
+            body: JSON.stringify({customer_account_id: account, quote_id: quote.quote_id})
+        });
+        if (!checkout.ok) throw new Error();
+        const result = await checkout.json();
+        if (!result.checkout_url || result.quote_id !== quote.quote_id) throw new Error();
+        location.assign(result.checkout_url);
+    } catch {
+        error.textContent = "Sandbox checkout could not start. Review your quote and try again.";
+        button.disabled = false;
+    }
+});
+</script>"""
+    return HTMLResponse(f"""<!doctype html>
+<html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Checkout confirmation | UAD</title></head><body>
+<main><h1>Checkout confirmation</h1>
+<p>{int(quote["quantity"])} credits for {cents // 100}.{cents % 100:02d} {escape(quote["currency"].upper())}</p>
+{action}
+<a href="../../credit-packages?{urlencode(dict(customer_account_id=customer_account_id))}">Back to credit packages</a>
+</main></body></html>""", headers={"Cache-Control": "private, no-store"})
 
 
 @router.post("/credit-quotes/{quote_id}/accept")
@@ -2181,6 +2351,16 @@ def start_credit_checkout(request: Request, payload: CreditCheckoutRequest):
     provider = _checkout_provider
     if provider is None:
         provider = getattr(request.app.state, "_configured_checkout", None)
+    # Use server-owned release evidence before creating or replaying a session.
+    # Local provider simulations can run without a hosted deployment review.
+    state = request.scope.get("state", {})
+    if getattr(provider, "merchant_environment", None) == "production" and (
+        state.get("shared_deployment") or "deployment_readiness" in state
+    ):
+        evidence = state.get("deployment_readiness")
+        if (not isinstance(evidence, dict) or evidence.get("environment") != "production"
+                or evidence.get("stripe_checkout_ready") is not True):
+            raise HTTPException(503, "Live checkout is unavailable pending payment readiness.")
     with CustomerValidationStore().connection() as db:
         _initialize_quotes(db)
         _initialize_purchases(db)
@@ -3085,6 +3265,35 @@ def _valid_logout_notice(value):
         return False
 
 
+def session_cookie_path(request: Request) -> str:
+    base = request.scope.get("root_path", "").rstrip("/")
+    return base if base in ("/uad", "/uad-qa") else "/"
+
+
+def session_ended(request: Request, authentication, *, revoke=False) -> bool:
+    """Block local replay even while a sealed WorkOS session can validate offline."""
+    base = session_cookie_path(request)
+    if base == "/":
+        return False
+    session_id = getattr(authentication, "session_id", None)
+    if not isinstance(session_id, str) or not session_id:
+        if revoke:
+            raise ValueError("Missing hosted session identity")
+        return True
+    client = credentials_for(request)["WORKOS_CLIENT_ID"]
+    digest = hashlib.sha256(session_id.encode()).hexdigest()
+    key = (base, client, digest)
+    with CustomerValidationStore().connection() as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS ended_hosted_sessions (
+            base TEXT NOT NULL, client TEXT NOT NULL, digest TEXT NOT NULL,
+            PRIMARY KEY (base, client, digest))""")
+        if revoke:
+            db.execute("INSERT OR IGNORE INTO ended_hosted_sessions VALUES (?, ?, ?)", key)
+            return True
+        return db.execute("""SELECT 1 FROM ended_hosted_sessions
+                             WHERE base=? AND client=? AND digest=?""", key).fetchone() is not None
+
+
 @router.post("/logout")
 def sign_out(request: Request):
     """Require a same-origin POST, then end the local and hosted session."""
@@ -3112,9 +3321,9 @@ def sign_out(request: Request):
     if request.headers.get("sec-fetch-site") == "cross-site":
         raise HTTPException(403, "Cross-site sign-out is not permitted.")
 
-    destination = "/signed-out"
+    destination = request.scope.get("root_path", "").rstrip("/") + "/signed-out"
     completed = False
-    sealed = request.cookies.get(main.SESSION_COOKIE_NAME)
+    sealed = request.cookies.get(main.session_cookie_name(session_cookie_path(request)))
     if sealed:
         required = ("WORKOS_API_KEY", "WORKOS_CLIENT_ID", "WORKOS_COOKIE_PASSWORD")
         if any(not credentials_for(request).get(name, "").strip() for name in required):
@@ -3133,8 +3342,9 @@ def sign_out(request: Request):
                 # browser. WorkOS must permit this URI in its configuration.
                 destination = workos.user_management.get_logout_url(
                     session_id=authentication.session_id,
-                    return_to=str(request.base_url).rstrip("/") + "/signed-out",
+                    return_to=str(request.url.replace(path=destination, query="")),
                 )
+                session_ended(request, authentication, revoke=True)
                 completed = True
             # An invalid local session is cleared without asserting provider
             # revocation or requiring another sign-in.
@@ -3145,12 +3355,12 @@ def sign_out(request: Request):
 
     response = RedirectResponse(destination, status_code=303,
                                 headers={"Cache-Control": "no-store"})
-    response.delete_cookie(main.SESSION_COOKIE_NAME, path="/")
-    response.delete_cookie("uad_logout_notice", path="/")
+    response.delete_cookie(main.session_cookie_name(session_cookie_path(request)), path=session_cookie_path(request))
+    response.delete_cookie("uad_logout_notice", path=session_cookie_path(request))
     if completed:
         response.set_cookie(
             "uad_logout_notice", _logout_notice(), max_age=300,
             httponly=True, secure=request.url.scheme == "https",
-            samesite="lax", path="/",
+            samesite="lax", path=session_cookie_path(request),
         )
     return response
