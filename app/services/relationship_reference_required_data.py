@@ -189,7 +189,7 @@ def evaluate_relationship_reference(root, investor, row):
             observed_value="relationship or reference integrity violation",
             expected_condition=row["Rule Logic"],
             source=Provenance(
-                source_document="data/data-constraints.csv",
+                source_document=row.get("_source_document", "unspecified rule source"),
                 source_version="UAD 3.6",
                 source_section=row["Unique ID"],
             ),

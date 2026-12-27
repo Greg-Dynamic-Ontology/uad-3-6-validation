@@ -4,7 +4,6 @@ Default: validate in memory. --write creates fixtures and manifest.
 Existing differing files are never overwritten. No production imports.
 """
 import argparse
-import csv
 import hashlib
 import os
 from copy import deepcopy
@@ -15,6 +14,18 @@ from rdflib import Graph, Literal, Namespace, RDF
 from rdflib.compare import isomorphic
 
 ROOT = Path(os.environ.get("UAD36_PROJECT_ROOT", Path(__file__).resolve().parents[2])).resolve()
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def _published_rules():
+    import sys
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from app.services.gse_constraint_sources import read_active_compliance_workbook_rows
+    return read_active_compliance_workbook_rows(ROOT / "config/configuration.ttl")
+
+
 OUTPUT = ROOT / "tests/fixtures/it_1/r1/s2/manufactured-home"
 TEMPLATE_REL = "tests/fixtures/it_1/r1/s1/UAD1687/Outbuilding-not-applicable.xml"
 TEMPLATE_SHA256 = "0e8ea899ed1d26472d1425fb6029a6067cc2cd6fc114aad5ba448684f8a44d2f"
@@ -33,7 +44,7 @@ DETAIL = "STRUCTURE/STRUCTURE_DETAIL"
 ANALYSIS = "STRUCTURE/STRUCTURE_ANALYSES/STRUCTURE_ANALYSIS/STRUCTURE_ANALYSIS_DETAIL"
 METHOD = "STRUCTURE/CONSTRUCTION_METHODS/CONSTRUCTION_METHOD/ConstructionMethodType"
 # Scope, condition path, applicable value, non-applicable value. Every binding
-# was reviewed against the CSV and the governed XML model, not validator output.
+# was reviewed against the workbook and the governed XML model, not validator output.
 SPECS = {'UAD1107': ('MANUFACTURED_HOME/MANUFACTURED_HOME_DETAIL',
              'ManufacturedHomeInstalledDate',
              '2019',
@@ -256,17 +267,16 @@ def build():
     selected = {str(single(inventory, n, T.ruleId)): n for n in family}
     if set(selected) != set(SPECS):
         raise ValueError("Tracker family membership differs from the reviewed twelve IDs.")
-    with (ROOT / "data/data-constraints.csv").open(encoding="utf-8-sig", newline="") as stream:
-        rows = list(csv.DictReader(stream))
+    rows = list(_published_rules().rows)
     csv_rows = {}
     for rid, node in selected.items():
         matches = [r for r in rows if r["Message ID"] == rid]
         if len(matches) != 1:
-            raise ValueError(f"CSV must contain exactly one {rid}")
+            raise ValueError(f"workbook must contain exactly one {rid}")
         row = matches[0]
         for column, predicate in SOURCE_FIELDS.items():
             if row[column] != str(single(inventory, node, predicate)):
-                raise ValueError(f"CSV/tracker disagreement: {rid} {column}")
+                raise ValueError(f"workbook/tracker disagreement: {rid} {column}")
         parent, target, _, conditions = SPECS[rid]
         expected_path = "../VALUATION_ANALYSIS/PROPERTIES/PROPERTY/IMPROVEMENTS/IMPROVEMENT/" + parent + "/"
         if row[" xPath"] != expected_path or row["Primary Data Element"] != target:
@@ -298,7 +308,7 @@ def build():
         'UAD1110, UAD1116, UAD1117, UAD1119, UAD1120 use ConstructionMethod in source prose. '
         'This derived binding uses STRUCTURE/CONSTRUCTION_METHODS/CONSTRUCTION_METHOD/ConstructionMethodType, '
         'as defined by the governed XSD and demonstrated in the published MH1_Appraisal_v1.4.xml. '
-        'Original CSV Rule Logic remains unchanged.'
+        'Original workbook Rule Logic remains unchanged.'
     )))
     graph.add((C.manifest, M.bindingEvidence, Literal(
         'chatgpt-sources/sources/samples/UAD/Appendix D-1 URAR Sample Use Cases and XML Files/Appendix D-1 MH1_Appraisal/MH1_Appraisal_v1.4.xml'

@@ -12,19 +12,19 @@ Feature: Verify deployed UAD constraints against every applicable agency XML occ
   # Rules 11 and 12 leave the configured delay n in seconds to the operator.
 
   @IT-100R1
-  Rule: Reconcile constraint sources before generating the suite
+  Rule: Inventory the published agency workbook before generating the suite
 
     @IT-100R1S1
-    Scenario: Compare the workbook with the existing export
-      Given data/data-constraints.xlsx and data/data-constraints.csv
-      When the generator inventories both versions
-      Then it records source digests, sheet names, row locations and raw identifiers
-      And it reports additions, omissions, duplicates and differences in logic, paths, severity and limits
-      And no row is silently dropped or matched solely by row position
+    Scenario: Inventory the published compliance workbook
+      Given the active published Appendix H-1 workbook and rule worksheet selected by config/configuration.ttl
+      When the generator inventories the rule worksheet without any CSV input
+      Then it records the workbook path, SHA-256 digest, worksheet, physical row numbers and raw identifiers
+      And it preserves rule logic, paths, severity, limits and all other governed fields
+      And it reports blank and repeated identifiers without dropping or merging their rows
 
     @IT-100R1S2
     Scenario: Block an ambiguous rule set
-      Given an unresolved discrepancy, blank identifier or repeated identifier
+      Given an unresolved workbook discrepancy, blank identifier or repeated identifier
       When release generation is requested
       Then the affected rows and reason are reported
       And no release suite is published until an approved mapping resolves their disposition
@@ -33,7 +33,7 @@ Feature: Verify deployed UAD constraints against every applicable agency XML occ
     Scenario: Freeze the approved specification
       Given each input row has a reviewed disposition and each distinct constraint has a stable key
       When the approved revision is selected
-      Then the manifest identifies its source digests, mapping revision and included constraint keys
+      Then the manifest identifies the workbook digest, worksheet, mapping revision and included constraint keys
       And changing an input invalidates the approval for the changed revision
 
   @IT-100R2

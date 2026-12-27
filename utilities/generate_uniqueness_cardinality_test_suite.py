@@ -1,7 +1,6 @@
 """Generate the IT-1R5S1 RDF suite from governed source rows."""
 
 import copy
-import csv
 import hashlib
 import json
 from pathlib import Path
@@ -13,8 +12,23 @@ from rdflib import Graph, Namespace, URIRef
 
 
 ROOT = Path(__file__).resolve().parents[1]
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def _published_rules():
+    import sys
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from app.services.gse_constraint_sources import read_active_compliance_workbook_rows
+    return read_active_compliance_workbook_rows(ROOT / "config/configuration.ttl")
+
+
+def _inventory_path():
+    return _published_rules().workbook_path.relative_to(ROOT).as_posix()
+
+
 TRACKING = ROOT / "data/spreadsheet-rule-category-tracking.ttl"
-RULES = ROOT / "data/data-constraints.csv"
 OUTPUT = ROOT / (
     "data/uad36-test-suite/tests/fixtures/uniqueness_cardinality/"
     "test-suite.ttl"
@@ -243,11 +257,10 @@ def main():
             f"extra={sorted(set(BINDINGS) - set(rule_ids))}"
         )
 
-    with RULES.open(encoding="utf-8-sig", newline="") as stream:
-        rows = list(csv.DictReader(stream))
+    rows = list(_published_rules().rows)
     source = {row["Message ID"]: row for row in rows if row["Message ID"] in rule_ids}
     if set(source) != set(rule_ids):
-        raise ValueError("The source CSV does not contain every governed rule")
+        raise ValueError("The source workbook does not contain every governed rule")
 
     parser = etree.XMLParser(resolve_entities=False, no_network=True)
     schema = etree.XMLSchema(etree.parse(str(SCHEMA), parser))
@@ -286,7 +299,7 @@ def main():
         "    t:hasCase "
         + ",\n        ".join(f"case:{rule_id}" for rule_id in rule_ids)
         + " ;",
-        "    t:ruleInventoryPath " + literal("data/data-constraints.csv") + " ;",
+        '    t:ruleInventoryPath "' + _inventory_path() + '" ;',
         "    t:scenarioId " + literal("IT-1R5S1") + " .",
         "",
     ]

@@ -147,7 +147,7 @@ def evaluate_single_equality(root, investor, row):
                 violation_kind="MissingRequiredValue", data_location=location,
                 nearest_existing_ancestor=_absolute(existing, parents) if not elements else None,
                 observed_value="missing, empty, or nil", expected_condition=row["Rule Logic"],
-                source=Provenance(source_document="data/data-constraints.csv", source_version="UAD 3.6", source_section=row["Unique ID"]),
+                source=Provenance(source_document=row.get("_source_document", "unspecified rule source"), source_version="UAD 3.6", source_section=row["Unique ID"]),
                 finding=row["Message Text"],
             ))
     return findings

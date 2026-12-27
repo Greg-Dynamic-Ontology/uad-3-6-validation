@@ -168,7 +168,7 @@ def _finding(row, record, investor, context=None):
         source=Provenance(
             source_document=row.get(
                 "_source_document",
-                "data/data-constraints.csv",
+                "unspecified rule source",
             ),
             source_version=row.get(
                 "_source_version",

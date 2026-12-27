@@ -6,7 +6,6 @@ and matching hashes in the previous manifest. No production files are changed.
 """
 
 import argparse
-import csv
 import hashlib
 import json
 import os
@@ -21,6 +20,18 @@ from rdflib.compare import isomorphic
 
 
 ROOT = Path(__file__).resolve().parents[2]
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def _published_rules():
+    import sys
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from app.services.gse_constraint_sources import read_active_compliance_workbook_rows
+    return read_active_compliance_workbook_rows(ROOT / "config/configuration.ttl")
+
+
 FIXTURES = "tests/fixtures/it_1/r11/s1"
 GENERATOR = "scripts/testing/generate_it_1_r11_s1_fixtures.py"
 SOURCE = (
@@ -34,7 +45,6 @@ SCHEMA = (
     "Combined/GSE_UAD_3.6.0_v1.3.xsd"
 )
 TRACKING = "data/spreadsheet-rule-category-tracking.ttl"
-CSV = "data/data-constraints.csv"
 EVALUATION_DATE = date(2026, 10, 2)
 EFFECTIVE_DATE = "2019-09-20"
 AGE_LIMIT = (EVALUATION_DATE - timedelta(days=367)).isoformat()
@@ -204,22 +214,21 @@ def source_rows():
         raise ValueError(
             "Governed chronology membership differs from reviewed 14 rows"
         )
-    with (ROOT / CSV).open(encoding="utf-8-sig", newline="") as stream:
-        rows = list(csv.DictReader(stream))
+    rows = list(_published_rules().rows)
     selected = {}
     for rule_id, expected_hash in FINGERPRINTS.items():
         matches = [row for row in rows if row["Message ID"] == rule_id]
         if len(matches) != 1:
-            raise ValueError(f"{rule_id}: expected one original CSV row")
+            raise ValueError(f"{rule_id}: expected one original workbook row")
         row = matches[0]
         if fingerprint(row) != expected_hash:
-            raise ValueError(f"{rule_id}: reviewed CSV definition changed")
+            raise ValueError(f"{rule_id}: reviewed workbook definition changed")
         for column, predicate in FIELDS.items():
             key = str(predicate).removeprefix(str(T))
             values = list(tracking.objects(governed[rule_id], WT[key]))
             if len(values) != 1 or str(values[0]) != row[column]:
                 raise ValueError(
-                    f"{rule_id}: CSV/tracking mismatch for {column}"
+                    f"{rule_id}: workbook/tracking mismatch for {column}"
                 )
         selected[rule_id] = (row, governed[rule_id])
     return selected
@@ -425,7 +434,7 @@ def build():
         "schemaSha256": sha256((ROOT / SCHEMA).read_bytes()),
         "note": (
             "Schema-valid chronology fixtures derived from published SF1 XML. "
-            "Expectations apply to the selected original CSV row only. Other "
+            "Expectations apply to the selected original workbook row only. Other "
             "business-rule findings may occur. Clock-dependent endpoint replay "
             "requires the recorded evaluation date."
         ),

@@ -1,6 +1,5 @@
 """Generate the IT-1R3S1 RDF inventory from governed source rows."""
 
-import csv
 import copy
 import glob
 import hashlib
@@ -12,8 +11,23 @@ from rdflib import Graph, Namespace, URIRef
 
 
 ROOT = Path(__file__).resolve().parents[1]
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def _published_rules():
+    import sys
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from app.services.gse_constraint_sources import read_active_compliance_workbook_rows
+    return read_active_compliance_workbook_rows(ROOT / "config/configuration.ttl")
+
+
+def _inventory_path():
+    return _published_rules().workbook_path.relative_to(ROOT).as_posix()
+
+
 TRACKING = ROOT / "data/spreadsheet-rule-category-tracking.ttl"
-RULES = ROOT / "data/data-constraints.csv"
 OUTPUT = ROOT / (
     "data/uad36-test-suite/tests/fixtures/required_structures/"
     "required-structures-test-suite.ttl"
@@ -279,11 +293,10 @@ def main():
     if len(rule_ids) != 98 or len(set(rule_ids)) != 98:
         raise ValueError("Required-structure inventory must contain 98 rules")
 
-    with RULES.open(encoding="utf-8-sig", newline="") as stream:
-        source = {
-            row["Message ID"]: row for row in csv.DictReader(stream)
-            if row["Message ID"] in rule_ids
-        }
+    source = {
+        row["Message ID"]: row for row in _published_rules().rows
+        if row["Message ID"] in rule_ids
+    }
     missing = sorted(set(rule_ids) - set(source))
     if missing:
         raise ValueError("Missing governed source rows: " + ", ".join(missing))
@@ -302,7 +315,7 @@ def main():
         "    t:hasCase "
         + ",\n        ".join(f"case:{rule_id}" for rule_id in rule_ids)
         + " ;",
-        "    t:ruleInventoryPath " + literal("data/data-constraints.csv") + " ;",
+        '    t:ruleInventoryPath "' + _inventory_path() + '" ;',
         "    t:scenarioId " + literal("IT-1R3S1") + " .",
         "",
     ]

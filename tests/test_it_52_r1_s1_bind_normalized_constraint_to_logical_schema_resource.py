@@ -13,7 +13,9 @@ from rdflib import Graph, Namespace, RDF, URIRef
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-SOURCE_CSV = PROJECT_ROOT / "data" / "data-constraints.csv"
+from tests.legacy_constraint_format import legacy_constraint_csv
+
+_fixture_dir, SOURCE_CSV = legacy_constraint_csv()
 
 CONSTRAINT_AGENT_MODULE = "app.services.constraint_normalization_agent"
 BINDING_AGENT_MODULE = "app.services.logical_schema_binding_agent"

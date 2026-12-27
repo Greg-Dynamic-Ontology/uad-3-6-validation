@@ -13,7 +13,9 @@ from app.services import constraint_normalization_agent
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-SOURCE_CSV = PROJECT_ROOT / "data" / "data-constraints.csv"
+from tests.legacy_constraint_format import legacy_constraint_csv
+
+_fixture_dir, SOURCE_CSV = legacy_constraint_csv()
 
 CONSTRAINT_VOCAB = Namespace(
     "https://dynamicontology.com/uad36/constraint-vocabulary#"

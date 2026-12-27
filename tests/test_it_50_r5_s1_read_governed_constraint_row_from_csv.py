@@ -13,7 +13,9 @@ from app.services.governed_constraint_source_reader import (
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-GOVERNED_CSV = PROJECT_ROOT / "data" / "data-constraints.csv"
+from tests.legacy_constraint_format import legacy_constraint_csv
+
+_fixture_dir, GOVERNED_CSV = legacy_constraint_csv()
 
 REQUIRED_SOURCE_COLUMNS = (
     "Unique ID",

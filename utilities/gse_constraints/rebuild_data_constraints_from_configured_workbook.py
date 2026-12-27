@@ -1,6 +1,6 @@
 """Build a review candidate CSV from the configured GSE source workbook.
 
-The active CSV is not modified. By default this script validates the selected
+The published workbook is not modified. By default this script validates the selected
 workbook and reports the number of source rows. Use --write-candidate to create
 data/data-constraints.from-gse.csv for review.
 """
@@ -21,7 +21,6 @@ from rdflib.namespace import RDFS
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CONFIGURATION_FILE = PROJECT_ROOT / "config" / "configuration.ttl"
-ACTIVE_CSV = PROJECT_ROOT / "data" / "data-constraints.csv"
 CANDIDATE_CSV = PROJECT_ROOT / "data" / "data-constraints.from-gse.csv"
 
 CFG = Namespace("https://dynamicontology.com/uad36/configuration#")
@@ -233,7 +232,7 @@ def write_candidate(
     *,
     replace_existing: bool,
 ) -> None:
-    """Write a separate candidate CSV without changing the active CSV."""
+    """Write a separate candidate CSV without changing the published workbook."""
 
     if CANDIDATE_CSV.exists() and not replace_existing:
         raise FileExistsError(
@@ -276,7 +275,7 @@ def parse_args() -> argparse.Namespace:
     mode.add_argument(
         "--write-candidate",
         action="store_true",
-        help="Create data/data-constraints.from-gse.csv; do not replace the active CSV.",
+        help="Create data/data-constraints.from-gse.csv; do not replace the published workbook.",
     )
     mode.add_argument(
         "--replace-candidate",
@@ -295,7 +294,6 @@ def main() -> int:
     print(f"Source: {source_label}")
     print(f"Sheet: {sheet_name}")
     print(f"Workbook: {workbook_path}")
-    print(f"Active application CSV remains: {ACTIVE_CSV}")
 
     if args.write_candidate or args.replace_candidate:
         write_candidate(

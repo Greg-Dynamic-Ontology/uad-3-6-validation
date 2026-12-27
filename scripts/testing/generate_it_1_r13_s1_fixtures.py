@@ -6,7 +6,6 @@ an existing ownership manifest and unchanged saved XML hashes.
 """
 
 import argparse
-import csv
 import hashlib
 import json
 import os
@@ -21,6 +20,22 @@ from rdflib.compare import isomorphic
 
 
 ROOT = Path(__file__).resolve().parents[2]
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def _published_rules():
+    import sys
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from app.services.gse_constraint_sources import read_active_compliance_workbook_rows
+    return read_active_compliance_workbook_rows(ROOT / "config/configuration.ttl")
+
+
+def _inventory_path():
+    return _published_rules().workbook_path.relative_to(ROOT).as_posix()
+
+
 FIXTURES = "tests/fixtures/it_1/r13/s1"
 GENERATOR = "scripts/testing/generate_it_1_r13_s1_fixtures.py"
 SOURCE = (
@@ -34,7 +49,6 @@ SCHEMA = (
     "Combined/GSE_UAD_3.6.0_v1.3.xsd"
 )
 TRACKING = "data/spreadsheet-rule-category-tracking.ttl"
-CSV = "data/data-constraints.csv"
 T = Namespace("urn:uad36:test-suite:vocab:")
 WT = Namespace("urn:uad36:work-tracking:vocab:")
 SUITE = URIRef("urn:uad36:test-suite:aggregate-cross-record-consistency")
@@ -195,16 +209,15 @@ def source_rows():
         raise ValueError(
             "Governed aggregate membership differs from reviewed eight rows"
         )
-    with (ROOT / CSV).open(encoding="utf-8-sig", newline="") as stream:
-        rows = list(csv.DictReader(stream))
+    rows = list(_published_rules().rows)
     selected = {}
     for rule_id, expected_hash in FINGERPRINTS.items():
         matches = [row for row in rows if row["Message ID"] == rule_id]
         if len(matches) != 1:
-            raise ValueError(f"{rule_id}: expected one original CSV row")
+            raise ValueError(f"{rule_id}: expected one original workbook row")
         row = matches[0]
         if fingerprint(row) != expected_hash:
-            raise ValueError(f"{rule_id}: reviewed CSV definition changed")
+            raise ValueError(f"{rule_id}: reviewed workbook definition changed")
         differences = []
         for column, predicate in FIELDS.items():
             key = str(predicate).removeprefix(str(T))
@@ -213,13 +226,13 @@ def source_rows():
             reason = ""
             if rule_id == "UAD1455" and column == "Rule Logic":
                 approved = approved.replace("Basement Access", "Below Grade Exterior Access")
-                reason = "Reviewed example-label difference; CSV remains authoritative"
+                reason = "Reviewed example-label difference; workbook remains authoritative"
             elif rule_id == "UAD1693" and column in {"Rule Logic", " xPath"}:
                 approved = approved.replace("\n", "\r\n")
                 reason = "Reviewed LF/CRLF literal difference; original values preserved"
             if len(values) != 1 or str(values[0]) != approved:
                 raise ValueError(
-                    f"{rule_id}: CSV/tracking mismatch for {column}"
+                    f"{rule_id}: workbook/tracking mismatch for {column}"
                 )
             if str(values[0]) != row[column]:
                 differences.append((column, row[column], str(values[0]), reason))
@@ -526,7 +539,7 @@ def build():
         "sourceRuleCount": len(FINGERPRINTS), "publishedSourcePath": SOURCE,
         "publishedSourceSha256": SOURCE_SHA256, "schemaPath": SCHEMA,
         "schemaSha256": sha256((ROOT / SCHEMA).read_bytes()),
-        "note": "Expectations apply to the selected original CSV row only. Source XPath values and reviewed CSV/TTL differences are preserved; target and mutation bindings are derived test knowledge. Cross-record row mismatches yield one finding per participating property group within a valuation analysis. Other business-rule findings may occur.",
+        "note": "Expectations apply to the selected original workbook row only. Source XPath values and reviewed workbook/TTL differences are preserved; target and mutation bindings are derived test knowledge. Cross-record row mismatches yield one finding per participating property group within a valuation analysis. Other business-rule findings may occur.",
     })
     for path in sorted((ROOT / SCHEMA).parent.glob("*.xsd")):
         node = URIRef(str(SUITE) + ":schema:" + path.name)
@@ -547,8 +560,8 @@ def build():
             record(node, {
                 "sourceColumn": column, "csvValue": csv_value,
                 "trackingValue": ttl_value, "reason": reason,
-                "csvPath": CSV, "trackingPath": TRACKING,
-                "authoritativeSource": CSV,
+                "workbookPath": _inventory_path(), "trackingPath": TRACKING,
+                "authoritativeSource": _inventory_path(),
             })
         root, target, mutation, after, location, changes, additions, removals = prepare(plan, original, schema_document)
         before = target.text if mutation == "text" else etree.tostring(target, encoding="unicode", with_tail=False)

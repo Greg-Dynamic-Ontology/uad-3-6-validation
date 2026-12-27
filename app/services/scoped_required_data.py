@@ -1108,7 +1108,7 @@ def _evaluate_correlated_instance(
                     observed_value="missing, empty, or nil",
                     expected_condition=specification.logic,
                     source=Provenance(
-                        source_document="data/data-constraints.csv",
+                        source_document=rule.get("_source_document", "unspecified rule source"),
                         source_version="UAD 3.6",
                         source_section=rule["Unique ID"],
                     ),
@@ -1357,7 +1357,7 @@ def evaluate_scoped_rule(
                         observed_value="missing, empty, or nil",
                         expected_condition=specification.logic,
                         source=Provenance(
-                            source_document="data/data-constraints.csv",
+                            source_document=rule.get("_source_document", "unspecified rule source"),
                             source_version="UAD 3.6",
                             source_section=rule["Unique ID"],
                         ),

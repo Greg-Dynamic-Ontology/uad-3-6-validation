@@ -237,7 +237,7 @@ def evaluate_date_chronology(root, investor, row):
             expected_condition=row["Rule Logic"],
             source=Provenance(
                 source_document=row.get(
-                    "_source_document", "data/data-constraints.csv"
+                    "_source_document", "unspecified rule source"
                 ),
                 source_version=row.get("_source_version", "UAD 3.6"),
                 source_section=row["Unique ID"],

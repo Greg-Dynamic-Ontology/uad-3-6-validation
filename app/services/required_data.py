@@ -65,7 +65,6 @@ from app.services.scoped_required_data import (
 
 
 ROOT = Path(__file__).resolve().parents[2]
-RULE_FILE = ROOT / "data" / "data-constraints.csv"
 NAMESPACE = "http://www.mismo.org/residential/2009/schemas"
 NS = {"m": NAMESPACE}
 logger = logging.getLogger(__name__)

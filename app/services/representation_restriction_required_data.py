@@ -194,7 +194,7 @@ def evaluate_representation_restriction(root, investor, row):
             observed_value=observed,
             expected_condition=row["Rule Logic"],
             source=Provenance(
-                source_document="data/data-constraints.csv",
+                source_document=row.get("_source_document", "unspecified rule source"),
                 source_version="UAD 3.6",
                 source_section=row["Unique ID"],
             ),

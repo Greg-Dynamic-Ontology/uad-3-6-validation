@@ -1,7 +1,6 @@
 """Generate the IT-1R6S1 RDF suite from governed numeric-bound rows."""
 
 import copy
-import csv
 import hashlib
 import json
 from pathlib import Path
@@ -11,8 +10,23 @@ from rdflib import Graph, Namespace, URIRef
 
 
 ROOT = Path(__file__).resolve().parents[1]
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def _published_rules():
+    import sys
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from app.services.gse_constraint_sources import read_active_compliance_workbook_rows
+    return read_active_compliance_workbook_rows(ROOT / "config/configuration.ttl")
+
+
+def _inventory_path():
+    return _published_rules().workbook_path.relative_to(ROOT).as_posix()
+
+
 TRACKING = ROOT / "data/spreadsheet-rule-category-tracking.ttl"
-RULES = ROOT / "data/data-constraints.csv"
 OUTPUT_DIR = ROOT / "data/uad36-test-suite/tests/fixtures/numeric_bounds"
 OUTPUT = OUTPUT_DIR / "test-suite.ttl"
 PRODUCTION_OUTPUT = ROOT / "data/numeric-bound-bindings.ttl"
@@ -197,14 +211,13 @@ def main():
     if set(rule_ids) != set(PRODUCTION_POLICIES):
         raise ValueError("Production policies do not match governed category")
 
-    with RULES.open(encoding="utf-8-sig", newline="") as stream:
-        source = {
-            row["Message ID"]: row
-            for row in csv.DictReader(stream)
-            if row["Message ID"] in rule_ids
-        }
+    source = {
+        row["Message ID"]: row
+        for row in _published_rules().rows
+        if row["Message ID"] in rule_ids
+    }
     if set(source) != set(rule_ids):
-        raise ValueError("The source CSV does not contain every governed rule")
+        raise ValueError("The source workbook does not contain every governed rule")
 
     parser = etree.XMLParser(resolve_entities=False, no_network=True)
     schema = etree.XMLSchema(etree.parse(str(SCHEMA), parser))
@@ -243,7 +256,7 @@ def main():
         "    t:hasCase "
         + ",\n        ".join(f"case:{rule_id}" for rule_id in rule_ids)
         + " ;",
-        '    t:ruleInventoryPath "data/data-constraints.csv" ;',
+        '    t:ruleInventoryPath "' + _inventory_path() + '" ;',
         '    t:scenarioId "IT-1R6S1" .',
         "",
     ]
