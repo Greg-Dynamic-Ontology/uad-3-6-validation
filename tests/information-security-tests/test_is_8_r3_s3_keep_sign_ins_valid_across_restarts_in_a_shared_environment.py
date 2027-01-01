@@ -1,4 +1,5 @@
 """IS-8R3S3. Exercise real UAD startup and cookie handling across processes."""
+import json
 import os
 import subprocess
 import sys
@@ -21,6 +22,10 @@ def probe(stage):
     from app import main
     from app.adapters.customer_validation_store import CustomerValidationStore
     from app.services.customer_accounts import CustomerAccountRole
+
+    # Keep the real startup preflight, but use only the probe's disposable
+    # GraphDB configuration, consistent with its synthetic storage inventory.
+    main.app.state.startup_configuration_file = Path.cwd() / "startup-configuration.ttl"
 
     def available(*args, **kwargs):
         response = BytesIO(b'{"head":{"vars":["id"]},"results":{"bindings":[]}}')
@@ -97,14 +102,55 @@ def probe(stage):
     return cookie if stage == "issue" else "ok"
 
 
+def isolated_storage_settings(tmp_path, deployment):
+    """Use distinct test-owned storage targets, stable across child restarts."""
+    root = tmp_path.resolve()
+    if deployment == "production":
+        inventory = {}
+        for name in ("production", "qa"):
+            mount = root / name
+            mount.mkdir(exist_ok=True)
+            inventory[name] = {
+                "volume_id": f"synthetic-{name}-sqlite-volume",
+                "mount_path": str(mount),
+                "sqlite_path": str(mount / "isolated.sqlite3"),
+                "repository_url": (
+                    f"http://{name}-graphdb.example.test:7200/repositories/synthetic-{name}"
+                ),
+            }
+        target = inventory[deployment]
+        endpoint = target["repository_url"].rsplit("/repositories/", 1)[0]
+        settings = {
+            "UAD_RAILWAY_STORAGE_INVENTORY": json.dumps(inventory),
+            "UAD_GRAPHDB_REPOSITORY_URL": target["repository_url"],
+            "UAD_CUSTOMER_STORE": target["sqlite_path"],
+        }
+    else:
+        # Staging retains its existing non-Railway startup path. Supplying a
+        # Railway inventory for staging would incorrectly trigger preflight.
+        endpoint = "http://staging-graphdb.example.test:7200"
+        settings = {"UAD_CUSTOMER_STORE": str(root / "isolated.sqlite3")}
+
+    # A disposable RDF configuration agrees with the selected storage binding.
+    # The child still parses it and validates the endpoint before the HTTP stub.
+    (root / "startup-configuration.ttl").write_text(
+        '@prefix cfg: <https://dynamicontology.com/uad36/configuration#> .\n'
+        '[] a cfg:ApplicationConfiguration ;\n'
+        f'    cfg:graphdbEndpoint <{endpoint}> ;\n'
+        '    cfg:graphdbStartupTimeoutSeconds 1 ;\n'
+        '    cfg:graphdbStartupMaxAttempts 1 .\n',
+        encoding="utf-8",
+    )
+    return settings
+
+
 def run_process(directory, deployment, stage, key, cookie=""):
     env = {k: v for k, v in os.environ.items() if k.upper() in {
         "SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "SYSTEMDRIVE", "COMSPEC",
     }}
     env.update(
-        TEMP=str(directory), TMP=str(directory),
+        TEMP=str(directory), TMP=str(directory), TMPDIR=str(directory),
         UAD_DEPLOYMENT_ENVIRONMENT=deployment,
-        UAD_CUSTOMER_STORE=str(directory / "isolated.sqlite3"),
         WORKOS_CLIENT_ID="client_dummy", WORKOS_API_KEY="dummy-api",
         WORKOS_REDIRECT_URI="https://testserver/auth/callback",
         UAD_PAYMENT_ENVIRONMENT="sandbox",
@@ -112,6 +158,8 @@ def run_process(directory, deployment, stage, key, cookie=""):
         UAD_PAYMENT_PROVIDER_API_KEY="dummy-provider",
         UAD_PAYMENT_NOTIFICATION_SIGNING_SECRET="dummy-signing",
     )
+    # Every issue/restore process receives the same database and inventory.
+    env.update(isolated_storage_settings(directory, deployment))
     if key is not None:
         env["WORKOS_COOKIE_PASSWORD"] = key
     result = subprocess.run(

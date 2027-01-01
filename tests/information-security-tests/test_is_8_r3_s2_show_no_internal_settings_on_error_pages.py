@@ -47,6 +47,10 @@ def probe():
     from fastapi.testclient import TestClient
     from app import main
 
+    # Keep the real startup preflight, but use only the probe's disposable
+    # GraphDB configuration, consistent with its synthetic storage inventory.
+    main.app.state.startup_configuration_file = Path.cwd() / "startup-configuration.ttl"
+
     settings = {
         "WORKOS_CLIENT_ID": "client_dummy_" + uuid4().hex,
         "WORKOS_API_KEY": "dummy-key-" + uuid4().hex,
@@ -126,6 +130,48 @@ def probe():
     print("IS8_RESULT " + json.dumps(findings))
 
 
+def isolated_storage_settings(tmp_path, deployment):
+    """Use distinct test-owned storage targets, stable across child restarts."""
+    root = tmp_path.resolve()
+    if deployment == "production":
+        inventory = {}
+        for name in ("production", "qa"):
+            mount = root / name
+            mount.mkdir(exist_ok=True)
+            inventory[name] = {
+                "volume_id": f"synthetic-{name}-sqlite-volume",
+                "mount_path": str(mount),
+                "sqlite_path": str(mount / "isolated.sqlite3"),
+                "repository_url": (
+                    f"http://{name}-graphdb.example.test:7200/repositories/synthetic-{name}"
+                ),
+            }
+        target = inventory[deployment]
+        endpoint = target["repository_url"].rsplit("/repositories/", 1)[0]
+        settings = {
+            "UAD_RAILWAY_STORAGE_INVENTORY": json.dumps(inventory),
+            "UAD_GRAPHDB_REPOSITORY_URL": target["repository_url"],
+            "UAD_CUSTOMER_STORE": target["sqlite_path"],
+        }
+    else:
+        # Staging retains its existing non-Railway startup path. Supplying a
+        # Railway inventory for staging would incorrectly trigger preflight.
+        endpoint = "http://staging-graphdb.example.test:7200"
+        settings = {"UAD_CUSTOMER_STORE": str(root / "isolated.sqlite3")}
+
+    # A disposable RDF configuration agrees with the selected storage binding.
+    # The child still parses it and validates the endpoint before the HTTP stub.
+    (root / "startup-configuration.ttl").write_text(
+        '@prefix cfg: <https://dynamicontology.com/uad36/configuration#> .\n'
+        '[] a cfg:ApplicationConfiguration ;\n'
+        f'    cfg:graphdbEndpoint <{endpoint}> ;\n'
+        '    cfg:graphdbStartupTimeoutSeconds 1 ;\n'
+        '    cfg:graphdbStartupMaxAttempts 1 .\n',
+        encoding="utf-8",
+    )
+    return settings
+
+
 @pytest.fixture(scope="module", params=["staging", "production"])
 def error_evidence(request, tmp_path_factory):
     folder = tmp_path_factory.mktemp("is8-errors")
@@ -135,8 +181,8 @@ def error_evidence(request, tmp_path_factory):
     env.update(
         TEMP=str(folder), TMP=str(folder), TMPDIR=str(folder),
         UAD_DEPLOYMENT_ENVIRONMENT=request.param,
-        UAD_CUSTOMER_STORE=str(folder / "isolated.sqlite3"),
     )
+    env.update(isolated_storage_settings(folder, request.param))
     result = subprocess.run(
         [sys.executable, "-B", str(Path(__file__).resolve())],
         cwd=folder, env=env, stdin=subprocess.DEVNULL, capture_output=True,

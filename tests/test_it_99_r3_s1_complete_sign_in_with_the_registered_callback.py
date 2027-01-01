@@ -23,7 +23,7 @@ def test_complete_sign_in_with_the_registered_callback(base, client_id, billing_
     callback = ORIGIN + base + "/auth/callback"
     destination = base + "/credit-packages?customer_account_id=" + ACCOUNT_ID
     credentials = dict(WORKOS_CLIENT_ID=client_id, WORKOS_REDIRECT_URI=callback,
-                       WORKOS_API_KEY="sk_test_synthetic_it99", WORKOS_COOKIE_PASSWORD="A" * 43 + "=")
+                       WORKOS_API_KEY="sk_dummy_workos_test_0", WORKOS_COOKIE_PASSWORD="A" * 43 + "=")
     factory = Mock()
     hosted = factory.return_value.user_management
     hosted.get_authorization_url.return_value = "https://auth.example.test/authorize"

@@ -1354,11 +1354,197 @@ def sync_qa_evidence(*, database, publish):
         return len(pending)
 
 
+def _coverage_evidence_report(*, matrix, cases, executions, reviewed, expected_pairs,
+                              build, specification_digest):
+    """Project reviewed QA evidence by planned case, independently of release approval.
+
+    A retry is another execution trace, not another manifest case. Only
+    evidence from this build and specification can determine its outcome.
+    Keep synthetic contexts outside original-occurrence and original-case
+    totals. Missing baseline or finding evidence remains missing.
+    """
+    from collections import Counter, defaultdict
+    from copy import deepcopy
+
+    def select(record, fields):
+        return {field: deepcopy(record[field]) for field in fields if field in record}
+
+    def findings(value, fields):
+        if not isinstance(value, (list, tuple)) or not all(isinstance(f, Mapping) for f in value):
+            return None
+        return [select(f, fields) for f in value]
+
+    def present(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    def pair_key(record):
+        return record["constraint_key"], record["source_id"]
+
+    points = defaultdict(set)
+    matrix_pair_counts = Counter(pair_key(row) for row in matrix)
+    for row in matrix:
+        points[pair_key(row)].update(path for path in (row.get("occurrences") or ()) if present(path))
+
+    # Scope the evidence before grouping. A trace used for two different
+    # cases is not authoritative evidence for either. Keep distinct retries
+    # and collapse identical deliveries of the same trace.
+    by_case = defaultdict(list)
+    trace_cases = defaultdict(set)
+    for execution in executions:
+        trace = (execution.get("run_id"), execution.get("submission_id"))
+        if (execution.get("build") != build
+                or execution.get("specification_digest") != specification_digest
+                or not all(map(present, trace))):
+            continue
+        key = execution["case_id"]
+        trace_cases[trace].add(key)
+        item = select(execution, (*_QA_EXECUTION, "case_id", "specification_digest"))
+        for role in _QA_LINKS:
+            if role in execution:
+                item[role] = findings(execution[role], _QA_FINDING)
+        # Deduplicate only the same logical delivery, not different attempts.
+        if item not in by_case[key]:
+            by_case[key].append(item)
+
+    original_cases = defaultdict(list)
+    synthetic_cases = []
+    counts = Counter()
+    duplicate_ids = Counter(case["case_id"] for case in cases)
+    seen_cases = set()
+    for case in cases:
+        key = case["case_id"]
+        if key in seen_cases:
+            continue
+        seen_cases.add(key)
+        pair = pair_key(case)
+        item = select(case, (*_QA_CASE, "source_id", "worksheet", "status", "reason",
+                             "xml_path", "xml_digest", "synthetic", "namespaces"))
+        if "expected_findings" in case:
+            item["expected_findings"] = findings(case["expected_findings"], _QA_FINDING)
+        for field in ("prerequisite_edits", "target_edits"):
+            if field in case:
+                item[field] = findings(case[field], ("path", "before", "after"))
+
+        evidence = by_case[key]
+        item["executions"] = evidence
+        trace_counts = Counter((e["run_id"], e["submission_id"]) for e in evidence)
+        ambiguous = any(count > 1 or len(trace_cases[trace]) > 1
+                        for trace, count in trace_counts.items())
+        observed = {e.get("outcome") for e in evidence}
+        synthetic = case.get("synthetic") is True
+        point = case.get("path", case.get("occurrence_key"))
+
+        if key in reviewed:
+            outcome = "EXCLUDED"
+            item["exclusion"] = deepcopy(reviewed[key])
+        elif (duplicate_ids[key] > 1 or pair not in expected_pairs
+              or (not synthetic and point not in points[pair])):
+            outcome = "BLOCKED"
+            item.setdefault("reason", "Case does not have a unique reviewed manifest occurrence")
+        elif case.get("status") in ("BLOCKED", "NOT IMPLEMENTED"):
+            outcome = case["status"]
+        elif ambiguous:
+            outcome = "BLOCKED"
+            item.setdefault("reason", "Conflicting or reused execution identity")
+        elif "FAIL" in observed:
+            # A passing retry cannot erase a recorded constraint mismatch.
+            outcome = "FAIL"
+        elif observed == {"PASS"}:
+            outcome = "PASS"
+        elif evidence:
+            outcome = "BLOCKED"
+        else:
+            outcome = "PENDING"
+        item["outcome"] = outcome
+        if synthetic:
+            synthetic_cases.append(item)
+        else:
+            original_cases[pair].append(item)
+            counts[outcome] += 1
+
+    rows = []
+    pair_counts = Counter()
+    seen_pairs = set()
+    for row in matrix:
+        pair = pair_key(row)
+        if pair in seen_pairs:
+            continue
+        seen_pairs.add(pair)
+        item = select(row, ("constraint_key", "source_id", "source_digest", "agency",
+                            "namespaces", "occurrences", "reason"))
+        baseline = row.get("baseline")
+        item["baseline"] = None
+        if isinstance(baseline, Mapping):
+            item["baseline"] = select(baseline, ("build", "status", "reason"))
+            if "findings" in baseline:
+                item["baseline"]["findings"] = findings(
+                    baseline["findings"], ("finding_id", "severity", "data_location", "count"))
+        variants = original_cases[pair]
+        item["cases"] = variants
+        item["occurrences"] = list(row.get("occurrences") or ())
+        if "source_digest" not in item:
+            digests = {case.get("source_digest") for case in variants
+                       if present(case.get("source_digest"))}
+            if len(digests) == 1:
+                item["source_digest"] = digests.pop()
+
+        applicability = row["status"]
+        item["applicability"] = applicability
+        outcomes = {case["outcome"] for case in variants}
+        covered = {case.get("path", case.get("occurrence_key")) for case in variants}
+        if pair not in expected_pairs or matrix_pair_counts[pair] > 1:
+            status = "BLOCKED"
+            item.setdefault("reason", "Unexpected or duplicate constraint/source pair")
+        elif (applicability == "NOT APPLICABLE" and present(row.get("reason"))
+              and not points[pair] and not variants):
+            status = "NOT APPLICABLE"
+        elif applicability == "NOT IMPLEMENTED":
+            status = "NOT IMPLEMENTED"
+        elif applicability != "APPLICABLE":
+            status = "BLOCKED"
+        elif "FAIL" in outcomes:
+            status = "FAIL"
+        elif (not points[pair] or points[pair] - covered
+              or outcomes.intersection(("BLOCKED", "PENDING"))):
+            status = "BLOCKED"
+        elif "NOT IMPLEMENTED" in outcomes:
+            status = "NOT IMPLEMENTED"
+        elif "PASS" in outcomes and outcomes <= {"PASS", "EXCLUDED"}:
+            status = "PASS"
+        else:
+            status = "BLOCKED"
+        item["status"] = status
+        rows.append(item)
+        pair_counts[status] += 1
+
+    # Missing rows remain visible as gaps, including any orphaned manifest
+    # cases, so the detailed report never silently loses planned work.
+    for pair in sorted((expected_pairs | original_cases.keys()) - seen_pairs):
+        rows.append({
+            "constraint_key": pair[0], "source_id": pair[1],
+            "status": "BLOCKED", "reason": "Missing reviewed constraint/source pair",
+            "occurrences": [], "baseline": None, "cases": original_cases[pair],
+        })
+        pair_counts["BLOCKED"] += 1
+
+    return {
+        "matrix": rows,
+        "pair_counts": dict(pair_counts),
+        "case_counts": dict(counts),
+        "synthetic_cases": synthetic_cases,
+        "original_occurrence_count": sum(len(paths) for paths in points.values()),
+        "manifest_case_count": len(seen_cases),
+    }
+
+
 def evaluate_coverage_gate(*, constraint_keys, source_ids, matrix, cases, executions,
                            exclusions, build, specification_digest):
-    """Evaluate one candidate against the supplied plan and reviewed case exclusions."""
+    """Evaluate one candidate and expose the evidence behind its coverage."""
     from itertools import product
 
+    # Both the existing approval gate and the reviewer view consume these
+    # inputs. Materialize once so iterable callers get the same evidence.
+    matrix, cases, executions = tuple(matrix), tuple(cases), tuple(executions)
     issues = []
 
     def present(value):
@@ -1451,6 +1637,11 @@ def evaluate_coverage_gate(*, constraint_keys, source_ids, matrix, cases, execut
         "coverage_percent": 100 * len(passed) / len(required) if required else 0,
         "excluded_count": len(reviewed),
         "exclusions": list(reviewed.values()),
+        **_coverage_evidence_report(
+            matrix=matrix, cases=cases, executions=executions, reviewed=reviewed,
+            expected_pairs=expected_pairs, build=build,
+            specification_digest=specification_digest,
+        ),
     }
 
 

@@ -3,12 +3,38 @@
 from __future__ import annotations
 
 from datetime import date
+from inspect import unwrap
 import sys
 
 import pytest
 
 
 CANONICAL_ARTIFACT_MARKER = "canonical_artifact"
+
+
+# pytest-playwright holds a synchronous asyncio loop for as long as its
+# Playwright fixture is alive. The default session scope prevents later tests
+# from using asyncio.run() or managing their own sync_playwright() context.
+# Override the five fixtures in the observed dependency chain together:
+# keeping even one dependent fixture session-scoped would cause ScopeMismatch.
+# Re-register the plugin's original fixture bodies rather than replacing its
+# browser selection, launch/connect options, context options or teardown.
+# Non-browser runs may still use conftest without the optional dev plugin.
+try:
+    from pytest_playwright import pytest_playwright as _playwright_plugin
+except ModuleNotFoundError as exc:
+    if exc.name != "pytest_playwright":
+        raise
+else:
+    def _function_scoped_playwright_fixture(name: str):
+        original = unwrap(getattr(_playwright_plugin, name))
+        return pytest.fixture(scope="function", name=name)(original)
+
+    playwright = _function_scoped_playwright_fixture("playwright")
+    browser_type = _function_scoped_playwright_fixture("browser_type")
+    launch_browser = _function_scoped_playwright_fixture("launch_browser")
+    browser = _function_scoped_playwright_fixture("browser")
+    browser_context_args = _function_scoped_playwright_fixture("browser_context_args")
 
 
 @pytest.fixture(scope="session", autouse=True)

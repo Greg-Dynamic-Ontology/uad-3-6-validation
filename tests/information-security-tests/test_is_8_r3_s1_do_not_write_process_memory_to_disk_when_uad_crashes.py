@@ -6,6 +6,7 @@ The native test reads the real Linux process limit. Neither triggers a crash.
 
 import asyncio
 from io import BytesIO
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -46,6 +47,10 @@ def probe(mode):
 
     from app import main
 
+    # Use only the test-owned startup configuration, never the host's active
+    # GraphDB configuration. The real startup validation still runs.
+    main.app.state.startup_configuration_file = Path.cwd() / "startup-configuration.ttl"
+
     def available(*args, **kwargs):
         response = BytesIO(b'{"head":{"vars":["id"]},"results":{"bindings":[]}}')
         response.status = 200
@@ -82,6 +87,48 @@ def probe(mode):
     print("IS-8R3S1 verified")
 
 
+def isolated_storage_settings(tmp_path, deployment):
+    """Satisfy deployment preflight with distinct, disposable storage targets."""
+    root = tmp_path.resolve()
+    if deployment == "production":
+        inventory = {}
+        for name in ("production", "qa"):
+            mount = root / name
+            mount.mkdir()
+            inventory[name] = {
+                "volume_id": f"synthetic-{name}-sqlite-volume",
+                "mount_path": str(mount),
+                "sqlite_path": str(mount / "isolated.sqlite3"),
+                "repository_url": (
+                    f"http://{name}-graphdb.example.test:7200/repositories/synthetic-{name}"
+                ),
+            }
+        target = inventory[deployment]
+        endpoint = target["repository_url"].rsplit("/repositories/", 1)[0]
+        settings = {
+            "UAD_RAILWAY_STORAGE_INVENTORY": json.dumps(inventory),
+            "UAD_GRAPHDB_REPOSITORY_URL": target["repository_url"],
+            "UAD_CUSTOMER_STORE": target["sqlite_path"],
+        }
+    else:
+        # Staging retains its existing non-Railway startup path. Supplying a
+        # Railway inventory for staging would incorrectly trigger preflight.
+        endpoint = "http://staging-graphdb.example.test:7200"
+        settings = {"UAD_CUSTOMER_STORE": str(root / "isolated.sqlite3")}
+
+    # A disposable RDF configuration agrees with the selected storage binding.
+    # The child still parses it and validates the endpoint before the HTTP stub.
+    (root / "startup-configuration.ttl").write_text(
+        '@prefix cfg: <https://dynamicontology.com/uad36/configuration#> .\n'
+        '[] a cfg:ApplicationConfiguration ;\n'
+        f'    cfg:graphdbEndpoint <{endpoint}> ;\n'
+        '    cfg:graphdbStartupTimeoutSeconds 1 ;\n'
+        '    cfg:graphdbStartupMaxAttempts 1 .\n',
+        encoding="utf-8",
+    )
+    return settings
+
+
 def run_probe(tmp_path, deployment, mode):
     # Never inherit the developer's credentials or change the pytest process.
     env = {k: v for k, v in os.environ.items() if k.upper() in {
@@ -89,13 +136,13 @@ def run_probe(tmp_path, deployment, mode):
     }}
     env.update(
         TEMP=str(tmp_path), TMP=str(tmp_path), TMPDIR=str(tmp_path),
-        UAD_CUSTOMER_STORE=str(tmp_path / "isolated.sqlite3"),
         UAD_DEPLOYMENT_ENVIRONMENT=deployment,
         WORKOS_CLIENT_ID="client_dummy_core_limit",
         WORKOS_API_KEY="dummy-core-limit-key",
         WORKOS_COOKIE_PASSWORD=Fernet.generate_key().decode("ascii"),
         WORKOS_REDIRECT_URI="https://uad.example.test/auth/callback",
     )
+    env.update(isolated_storage_settings(tmp_path, deployment))
     result = subprocess.run(
         [sys.executable, "-B", "-u", str(Path(__file__).resolve()), mode],
         cwd=tmp_path, env=env, stdin=subprocess.DEVNULL,

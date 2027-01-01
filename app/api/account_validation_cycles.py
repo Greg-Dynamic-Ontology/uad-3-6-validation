@@ -1,8 +1,12 @@
 """Authenticated HTTP boundary for durable report-validation cycles."""
 
 from functools import partial
+from hashlib import sha256
+from hmac import compare_digest
 from html import escape
 import json
+import os
+import sqlite3
 from pathlib import Path
 from urllib.parse import urlencode
 from uuid import uuid4
@@ -15,6 +19,7 @@ from starlette.concurrency import run_in_threadpool
 from app.services.account_cycle_validation import (
     ROOT,
     CycleStore,
+    RunnerScopeDenied,
     UndeliveredValidation,
     submit_new_cycle,
 )
@@ -23,6 +28,8 @@ from app.services.validation import validation_service
 
 
 router = APIRouter()
+_QA_RUNNER = "UAD_DEPLOYMENT_TEST_RUNNER"
+_QA_HEADERS = {"Cache-Control": "private, no-store", "Vary": "Cookie, Authorization"}
 
 
 class NewCycleRequest(BaseModel):
@@ -117,8 +124,38 @@ async def resubmit_account_cycle(request: Request, customer_account_id: str, val
 
 
 async def _submit_report(request, customer_account_id, target_cycle_id=None):
-    # Authenticate before parsing client identities or touching storage.
-    context = _authorized(request, customer_account_id)
+    # Authenticate before parsing client identities or protected report data.
+    token_digest = _qa_runner_bearer_digest(request, _QA_HEADERS)
+    reauthorize = None
+    if token_digest is None:
+        context = _authorized(request, customer_account_id)
+    else:
+        def reauthorize(db):
+            _authorize_qa_runner_grant(
+                db, customer_account_id, token_digest, _QA_HEADERS,
+                permission="submit_validation", denied_status=401,
+            )
+
+        try:
+            with CycleStore().store.connection() as db:
+                reauthorize(db)
+        except sqlite3.Error:
+            raise HTTPException(503, "Service authorization unavailable.", headers=_QA_HEADERS) from None
+        context = {
+            "user_account_id": _QA_RUNNER, "actor_type": "service",
+            "service_identity": _QA_RUNNER,
+        }
+    # This is the trusted output of authentication, not the HTTP payload.
+    # Existing human account contexts have no actor_type field.
+    actor_type = context.get("actor_type", "human")
+    principal = {}
+    if actor_type == "service":
+        identity = context.get("service_identity")
+        if not isinstance(identity, str) or identity != context["user_account_id"]:
+            raise HTTPException(403, "Invalid authenticated service identity.")
+        principal["service_identity"] = identity
+    elif actor_type != "human":
+        raise HTTPException(403, "Invalid authenticated principal type.")
     origin = request.headers.get("origin")
     if origin and origin.rstrip("/") != str(request.base_url).rstrip("/"):
         raise HTTPException(
@@ -149,6 +186,10 @@ async def _submit_report(request, customer_account_id, target_cycle_id=None):
             "default configuration.",
         )
 
+    if actor_type == "service" and any(value is not None for value in (
+        payload.entitlement_id, payload.clarifies_request_key, payload.roster_membership_id,
+    )):
+        raise HTTPException(403, "Service access cannot select another billing context.")
     if target_cycle_id is not None and any(value is not None for value in (
         payload.entitlement_id, payload.clarifies_request_key, payload.roster_membership_id,
     )):
@@ -161,7 +202,7 @@ async def _submit_report(request, customer_account_id, target_cycle_id=None):
                 raise HTTPException(403, "An active roster membership is required.")
 
     retention = {}
-    if membership_id is None and payload.entitlement_id is None:
+    if actor_type == "human" and membership_id is None and payload.entitlement_id is None:
         policy = getattr(request.app.state, "pending_submission_policy", None)
         if isinstance(policy, dict) and policy.get("enabled") is True:
             retention = {
@@ -174,6 +215,8 @@ async def _submit_report(request, customer_account_id, target_cycle_id=None):
             partial(
                 submit_new_cycle,
                 **retention,
+                **principal,
+                **({"reauthorize": reauthorize} if reauthorize is not None else {}),
                 account_id=customer_account_id,
                 entitlement_id=payload.entitlement_id,
                 **({"target_cycle_id": target_cycle_id} if target_cycle_id is not None else {}),
@@ -216,6 +259,10 @@ async def _submit_report(request, customer_account_id, target_cycle_id=None):
                 headers={"Cache-Control": "private, no-store", "Vary": "Cookie"},
                 content=content,
             )
+    except HTTPException:
+        raise
+    except RunnerScopeDenied as error:
+        raise HTTPException(403, str(error), headers=_QA_HEADERS) from None
     except PermissionError as error:
         raise HTTPException(402, str(error))
     except ValueError as error:
@@ -228,10 +275,122 @@ async def _submit_report(request, customer_account_id, target_cycle_id=None):
             "Validation could not complete. Check cycle history and credit balance before retrying.",
         )
 
-    return {
+    receipt = {
         "validation_cycle_id": cycle_id,
         "customer_account_id": customer_account_id,
     }
+    if token_digest is not None:
+        return JSONResponse(status_code=201, content=receipt, headers=_QA_HEADERS)
+    return receipt
+
+
+def _qa_runner_bearer_digest(request: Request, headers: dict[str, str]) -> str | None:
+    """Return a credential digest, or None for the existing browser-auth path."""
+    authorization = request.headers.getlist("authorization")
+    if not authorization:
+        return None
+
+    # An explicit credential must be valid; never fall back to a browser session.
+    if len(authorization) != 1:
+        raise HTTPException(401, "Invalid service credential.", headers=headers)
+    scheme, separator, token = authorization[0].partition(" ")
+    if (
+        scheme.lower() != "bearer"
+        or not separator
+        or not token
+        or not all(33 <= ord(char) <= 126 for char in token)
+    ):
+        raise HTTPException(401, "Invalid service credential.", headers=headers)
+
+    if os.environ.get("UAD_DEPLOYMENT_ENVIRONMENT", "").strip().lower() != "qa":
+        raise HTTPException(403, "Service access denied.", headers=headers)
+
+    return sha256(token.encode("ascii")).hexdigest()
+
+
+def _authorize_qa_runner_grant(
+    db, customer_account_id: str, token_digest: str, headers: dict[str, str],
+    *, permission: str = "reconcile_validation_request", denied_status: int = 403,
+) -> None:
+    """Require an active QA, account- and operation-scoped service grant."""
+    if os.environ.get("UAD_DEPLOYMENT_ENVIRONMENT", "").strip().lower() != "qa":
+        raise HTTPException(403, "Service access denied.", headers=headers)
+    grant = db.execute(
+        """SELECT g.token_sha256
+           FROM qa_service_grants g
+           JOIN entry_accounts a
+             ON a.customer_account_id=g.customer_account_id
+            AND a.active=1
+           WHERE g.service_identity=?
+             AND g.customer_account_id=?
+             AND g.environment=?
+             AND g.permission=?
+             AND g.active=1""",
+        (
+            _QA_RUNNER,
+            customer_account_id,
+            "qa",
+            permission,
+        ),
+    ).fetchone()
+    expected = grant["token_sha256"] if grant is not None else None
+    if (
+        not isinstance(expected, str)
+        or len(expected) != 64
+        or not expected.isascii()
+        or not compare_digest(expected, token_digest)
+    ):
+        raise HTTPException(denied_status, "Service access denied.", headers=headers)
+
+
+@router.get("/validation-cycles/by-request-key/{request_key}")
+def retrieve_account_cycle_by_request_key(
+    request: Request,
+    request_key: str,
+    customer_account_id: str,
+):
+    """Resolve an accepted submission without retrieving XML or running validation."""
+    headers = {"Cache-Control": "private, no-store", "Vary": "Cookie, Authorization"}
+    try:
+        token_digest = _qa_runner_bearer_digest(request, headers)
+        if token_digest is None:
+            _authorized(request, customer_account_id)
+        store = CycleStore().store
+        with store.connection() as db:
+            if token_digest is not None:
+                # Authorize and resolve against the same database snapshot.
+                db.execute("BEGIN")
+                _authorize_qa_runner_grant(
+                    db, customer_account_id, token_digest, headers
+                )
+            row = db.execute(
+                """SELECT r.cycle_id
+                   FROM cv_requests r
+                   JOIN account_validation_cycles c
+                     ON c.validation_cycle_id=r.cycle_id
+                    AND c.customer_account_id=r.account_id
+                   JOIN cv_cycles v ON v.cycle_id=r.cycle_id
+                   WHERE r.account_id=? AND r.request_key=?""",
+                (customer_account_id, request_key),
+            ).fetchone()
+    except sqlite3.Error:
+        # A failed read is not evidence that the host did not accept the request.
+        raise HTTPException(
+            503, "Validation request evidence is unavailable.", headers=headers
+        ) from None
+
+    if row is None:
+        raise HTTPException(
+            404, "Validation request not found in this account.", headers=headers
+        )
+    return JSONResponse(
+        content={
+            "customer_account_id": customer_account_id,
+            "request_key": request_key,
+            "validation_cycle_id": row["cycle_id"],
+        },
+        headers=headers,
+    )
 
 
 @router.get("/validation-cycles/{validation_cycle_id}")
@@ -240,13 +399,30 @@ def retrieve_account_cycle(
     validation_cycle_id: str,
     customer_account_id: str,
 ):
-    _authorized(request, customer_account_id)
-    saved = CycleStore().detail(validation_cycle_id, customer_account_id)
-    if saved is None:
-        raise HTTPException(
-            404, "Validation cycle not found in this account."
+    token_digest = _qa_runner_bearer_digest(request, _QA_HEADERS)
+    if token_digest is None:
+        _authorized(request, customer_account_id)
+        saved = CycleStore().detail(validation_cycle_id, customer_account_id)
+        if saved is None:
+            raise HTTPException(404, "Validation cycle not found in this account.")
+        return saved
+
+    def reauthorize(db):
+        _authorize_qa_runner_grant(
+            db, customer_account_id, token_digest, _QA_HEADERS,
+            permission="read_validation_result", denied_status=401,
         )
-    return saved
+
+    try:
+        saved = CycleStore().qa_runner_detail(
+            validation_cycle_id, customer_account_id, actor_id=_QA_RUNNER,
+            reauthorize=reauthorize,
+        )
+    except sqlite3.Error:
+        raise HTTPException(503, "Service result evidence unavailable.", headers=_QA_HEADERS) from None
+    if saved is None:
+        raise HTTPException(404, "Validation cycle not found in this account.", headers=_QA_HEADERS)
+    return JSONResponse(content=saved, headers=_QA_HEADERS)
 
 
 @router.get("/validation-runs/{run_id}")

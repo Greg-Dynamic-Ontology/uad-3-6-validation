@@ -59,7 +59,7 @@ def test_reject_an_invalid_authentication_context(base, case, billing_client, mo
 
     def start(root, destination):
         client.app_state.update(shared_deployment=True, service_credentials=dict(
-            WORKOS_API_KEY="sk_test_synthetic_it99", WORKOS_CLIENT_ID=CLIENTS[root],
+            WORKOS_API_KEY="sk_dummy_workos_test_0", WORKOS_CLIENT_ID=CLIENTS[root],
             WORKOS_COOKIE_PASSWORD="A" * 43 + "=", WORKOS_REDIRECT_URI=ORIGIN + root + "/auth/callback"))
         return client.get(root + "/login", params={"return_to": destination})
 

@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -54,6 +55,133 @@ def encoded(value):
             item.isoformat() if isinstance(item, datetime) else asdict(item)
         ),
     )
+
+
+# Origin is a property of the accepted submission, not an authorization
+# or billing decision. Only the host's authenticated identity and deployment
+# configuration may supply the inputs to this classification.
+_HUMAN_SUBMISSION_ORIGINS = {
+    "production": "CUSTOMER",
+    "qa": "QA_MANUAL",
+    "development": "DEVELOPER_TEST",
+}
+_SERVICE_SUBMISSION_ORIGINS = {
+    ("qa", "UAD_DEPLOYMENT_TEST_RUNNER"): "DEPLOYMENT_TEST",
+    ("test", "UAD_REGRESSION_TEST_RUNNER"): "REGRESSION_TEST",
+}
+
+
+def _submission_attribution(actor_id, service_identity=None):
+    if not isinstance(actor_id, str) or not actor_id.strip():
+        raise ValueError("An authenticated submission actor is required.")
+    environment = os.environ.get("UAD_DEPLOYMENT_ENVIRONMENT", "").strip().lower()
+    if service_identity is None:
+        # An absent or unrecognized environment must not confer test status.
+        origin = _HUMAN_SUBMISSION_ORIGINS.get(environment, "CUSTOMER")
+        actor_type = "human"
+    else:
+        if not isinstance(service_identity, str) or service_identity != actor_id:
+            raise ValueError("The service identity must match the authenticated actor.")
+        origin = _SERVICE_SUBMISSION_ORIGINS.get((environment, service_identity))
+        if origin is None:
+            raise ValueError("The service identity is not valid for this environment.")
+        actor_type = "service"
+    return {"origin": origin, "actor_id": actor_id, "actor_type": actor_type}
+
+
+def _completed_metric_duration(submission):
+    """Return an observed finite duration, never a pending or blocked interval."""
+    value = submission.get("duration_seconds")
+    if submission.get("outcome") not in ("PASS", "FAIL") or type(value) not in (int, float):
+        return None
+    try:
+        duration = float(value)
+    except OverflowError:
+        return None
+    return duration if math.isfinite(duration) and duration >= 0 else None
+
+
+def customer_submission_metrics(*, submissions):
+    """Aggregate accepted CUSTOMER submissions from trusted reporting inputs.
+
+    Each row represents one accepted submission, with its durable origin,
+    already attributed USD ledger contribution and recorded timing evidence.
+    This is a read-only projection, not a revenue recognition or billing rule.
+    """
+    count = 0
+    revenue = 0
+    durations = []
+    for submission in submissions:
+        if submission.get("origin") != _HUMAN_SUBMISSION_ORIGINS["production"]:
+            # Explicit inclusion: neither test nor unattributed records may
+            # contribute, regardless of their reported money or timing values.
+            continue
+        cents = submission.get("revenue_cents")
+        if type(cents) is not int or submission.get("currency") != "USD":
+            raise ValueError("Customer revenue requires USD ledger-attributed cents")
+        count += 1
+        revenue += cents
+        measurement = _completed_metric_duration(submission)
+        if measurement is not None:
+            durations.append(measurement)
+
+    measured = len(durations)
+    return {
+        "submission_count": count,
+        "currency": "USD",
+        "revenue_cents": revenue,
+        "latency": {
+            "count": measured,
+            "minimum_seconds": min(durations) if measured else None,
+            "maximum_seconds": max(durations) if measured else None,
+            "mean_seconds": math.fsum(value / measured for value in durations)
+            if measured else None,
+        },
+    }
+
+
+def qa_submission_metrics(*, submissions, reviewer_id, authorize):
+    """Inspect test timing and failure evidence after a trusted access check.
+
+    The caller supplies authenticated identity, a current server-side
+    authorization check, and normalized accepted submission evidence. No
+    customer, monetary, credential, or report payload fields are copied.
+    """
+    if (not isinstance(reviewer_id, str) or not reviewer_id.strip()
+            or not callable(authorize)
+            or authorize(reviewer_id, "inspect_qa_metrics") is not True):
+        raise PermissionError("QA metrics inspection is not authorized")
+
+    test_origins = (set(_HUMAN_SUBMISSION_ORIGINS.values())
+                    | set(_SERVICE_SUBMISSION_ORIGINS.values()))
+    test_origins.discard(_HUMAN_SUBMISSION_ORIGINS["production"])
+    by_build = {}
+    for submission in submissions:
+        origin = submission.get("origin")
+        if not isinstance(origin, str) or origin not in test_origins:
+            continue
+        build = submission.get("build")
+        submission_id = submission.get("validation_submission_id")
+        if (not isinstance(build, str) or not build.strip()
+                or not isinstance(submission_id, str) or not submission_id.strip()):
+            raise ValueError("QA metrics require a recorded build and submission identity")
+
+        group = by_build.setdefault(build, {
+            "submission_count": 0, "timing_history": [], "failure_history": [],
+        })
+        group["submission_count"] += 1
+        identity = {"validation_submission_id": submission_id, "origin": origin}
+        measurement = _completed_metric_duration(submission)
+        if measurement is not None:
+            group["timing_history"].append({**identity, "duration_seconds": measurement})
+        if submission.get("outcome") == "FAIL":
+            # A blocked or unreceived result is not a completed constraint failure.
+            reason = submission.get("reason")
+            group["failure_history"].append({
+                **identity, "outcome": "FAIL",
+                "reason": reason if isinstance(reason, str) else None,
+            })
+    return {"by_build": by_build}
 
 
 def current_coverage():
@@ -306,6 +434,38 @@ def account_credit_balance(db, account_id):
     return CreditBalance(**totals)
 
 
+class RunnerScopeDenied(RuntimeError):
+    """An authenticated QA runner requested a cycle outside its ownership."""
+
+
+def _runner_owned_cycle(db, cycle_id, account_id, actor_id):
+    """Require a service-created cycle containing only its attributed submissions."""
+    return db.execute(
+        """SELECT v.document
+           FROM cv_cycles v JOIN account_validation_cycles c
+             ON c.validation_cycle_id=v.cycle_id
+           WHERE v.cycle_id=? AND c.customer_account_id=?
+             AND json_extract(v.document, '$.actor_id')=?
+             AND EXISTS (SELECT 1 FROM cv_submissions s WHERE s.cycle_id=v.cycle_id)
+             AND NOT EXISTS (
+                 SELECT 1 FROM cv_submissions s
+                 WHERE s.cycle_id=v.cycle_id AND (
+                     json_extract(s.document, '$.actor_id') IS NOT ?
+                     OR json_extract(s.document, '$.actor_type') IS NOT 'service'
+                     OR json_extract(s.document, '$.origin') IS NOT 'DEPLOYMENT_TEST'
+                 )
+             )""",
+        (cycle_id, account_id, actor_id, actor_id),
+    ).fetchone()
+
+
+def _audit_runner_operation(db, event_type, account_id, actor_id):
+    db.execute(
+        "INSERT INTO entry_audit (event_type, customer_account_id, actor_id) VALUES (?, ?, ?)",
+        (event_type, account_id, actor_id),
+    )
+
+
 class CycleStore:
     def __init__(self, store=None):
         self.store = store or CustomerValidationStore()
@@ -485,6 +645,112 @@ class CycleStore:
                 ],
             }
 
+    def qa_runner_detail(self, cycle_id, account_id, *, actor_id, reauthorize):
+        """Retrieve only a runner-owned result, with authorization and audit atomically."""
+        with self.store.connection() as db:
+            # The same transaction serializes grant revocation, ownership
+            # verification, the result snapshot and its audit event.
+            db.execute("BEGIN IMMEDIATE")
+            reauthorize(db)
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cv_cycles'"
+            ).fetchone():
+                return None
+            row = _runner_owned_cycle(db, cycle_id, account_id, actor_id)
+            if row is None:
+                return None
+            cycle = json.loads(row[0])
+            submissions = [
+                json.loads(row[0]) for row in db.execute(
+                    "SELECT document FROM cv_submissions WHERE cycle_id=? ORDER BY rowid",
+                    (cycle_id,),
+                )
+            ]
+            result_id = cycle.get("current_validation_result_id")
+            result = None
+            if result_id is not None:
+                row = db.execute(
+                    "SELECT document FROM cv_results WHERE cycle_id=? AND result_id=?",
+                    (cycle_id, result_id),
+                ).fetchone()
+                if row is None:
+                    return None
+                result = json.loads(row[0])
+                if result.get("validation_submission_id") not in {
+                    submission["validation_submission_id"] for submission in submissions
+                }:
+                    return None
+            _audit_runner_operation(
+                db, "qa_runner_result_retrieved" if result is not None
+                else "qa_runner_cycle_status_read", account_id, actor_id,
+            )
+            # The runner needs correlation and validation evidence, not
+            # unrelated account, roster, financial or cycle history data.
+            return {"cycle": cycle, "submissions": submissions, "current_result": result}
+
+    def sync_submission_origins(self, graph) -> None:
+        """Rebuild submission attribution from authoritative, committed SQLite facts."""
+        from urllib.parse import quote
+
+        from rdflib import Namespace, URIRef
+        from app.core.namespaces import UAD
+
+        prov = Namespace("http://www.w3.org/ns/prov#")
+        prefix = "urn:uad:submission:"
+        # The projection is read-only: do not initialize, migrate or update
+        # the ledger, and do not access retained XML or a live GraphDB.
+        uri = self.store.path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.execute("BEGIN")
+            exists = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cv_submissions'"
+            ).fetchone()
+            rows = db.execute(
+                "SELECT submission_id, document FROM cv_submissions"
+            ).fetchall() if exists else []
+
+        desired = set()
+        for submission_id, document in rows:
+            record = json.loads(document)
+            if "origin" not in record:
+                # Historical submissions predate recorded attribution.
+                # Do not invent their origin from today's environment or actor.
+                continue
+            origin = record["origin"]
+            actor_id = record.get("actor_id")
+            actor_type = record.get("actor_type")
+            if actor_type == "human" and origin in _HUMAN_SUBMISSION_ORIGINS.values():
+                actor_prefix = "urn:uad:user:"
+            elif actor_type == "service" and origin in _SERVICE_SUBMISSION_ORIGINS.values():
+                actor_prefix = "urn:uad:service:"
+            else:
+                raise ValueError("Invalid stored submission origin or actor type.")
+            if (record.get("validation_submission_id") != submission_id
+                    or not isinstance(actor_id, str) or not actor_id.strip()):
+                raise ValueError("Invalid stored submission attribution.")
+            node = URIRef(prefix + quote(submission_id, safe=""))
+            actor = URIRef(actor_prefix + quote(actor_id, safe=""))
+            desired.update({
+                (node, RDF.type, UAD.ValidationSubmission),
+                (node, UAD.submissionOrigin, UAD[origin]),
+                (node, prov.wasAttributedTo, actor),
+            })
+
+        # Reconcile only the attribution triples owned by this projection.
+        # Retain other RDF about the same subject and all unrelated graphs.
+        current = {
+            triple for triple in graph
+            if isinstance(triple[0], URIRef) and triple[0].startswith(prefix)
+            and (
+                triple[1] in (UAD.submissionOrigin, prov.wasAttributedTo)
+                or (triple[1] == RDF.type and triple[2] == UAD.ValidationSubmission)
+            )
+        }
+        for triple in current - desired:
+            graph.remove(triple)
+        for triple in desired - current:
+            graph.add(triple)
+
     def run(self, run_id):
         with self.store.connection() as db:
             if not db.execute(
@@ -507,8 +773,9 @@ class CycleStore:
 class Repository:
     """Transaction-bound adapters for lifecycle and credit services."""
 
-    def __init__(self, db, cycle_id):
+    def __init__(self, db, cycle_id, *, submission_attribution=None):
         self.db, self.cycle_id = db, cycle_id
+        self.submission_attribution = submission_attribution
 
     def get_by_id(self, cycle_id):
         row = self.db.execute(
@@ -558,6 +825,8 @@ class Repository:
         return "sqlite:cv_submissions/" + self.submission_id
 
     def save_submission(self, submission):
+        if self.submission_attribution is None:
+            raise ValueError("Accepted submissions require authenticated attribution.")
         self.db.execute(
             "INSERT INTO cv_submissions VALUES(?,?,?,?)",
             (
@@ -567,6 +836,7 @@ class Repository:
                     {
                         **asdict(submission),
                         "package_name": self.artifact.package_name,
+                        **self.submission_attribution,
                     }
                 ),
                 self.artifact.content,
@@ -967,8 +1237,15 @@ def submit_new_cycle(
     *, account_id, actor_id, package_name, content, request_key, entitlement_id=None,
     clarifies_request_key=None, roster_membership_id=None, target_cycle_id=None,
     pending_policy=None, pending_key=None, resume_id=None, reauthorize=None,
+    service_identity=None,
 ):
     """Commit acceptance, execute validation, and retain its actual outcome."""
+    attribution = _submission_attribution(actor_id, service_identity)
+    qa_runner = service_identity == "UAD_DEPLOYMENT_TEST_RUNNER"
+    if qa_runner and any(value is not None for value in (
+        entitlement_id, clarifies_request_key, roster_membership_id, resume_id,
+    )):
+        raise RunnerScopeDenied("The QA runner cannot select another billing or retention context.")
     store = CycleStore()
     store.initialize()
     if resume_id is not None:
@@ -998,12 +1275,17 @@ def submit_new_cycle(
 
     with store.store.connection() as db:
         db.execute("BEGIN IMMEDIATE")
-        if resume_id is not None:
+        if resume_id is not None or reauthorize is not None:
             reauthorize(db)
+        runner_target = None
         if target_cycle_id is not None:
+            if qa_runner:
+                runner_target = _runner_owned_cycle(db, target_cycle_id, account_id, actor_id)
+                if runner_target is None:
+                    raise RunnerScopeDenied("The QA runner does not own the requested validation cycle.")
             # Bind the allowance and original sponsor under the same lock as acceptance.
             target = db.execute(
-                """SELECT c.entitlement_id, r.document
+                """SELECT c.entitlement_id, r.document, a.state AS target_state
                    FROM cv_entitled_cycles c
                    JOIN account_validation_cycles a ON a.validation_cycle_id=c.cycle_id
                    JOIN cv_results r ON r.cycle_id=c.cycle_id
@@ -1025,6 +1307,8 @@ def submit_new_cycle(
             (account_id, request_key),
         ).fetchone()
         if existing:
+            if qa_runner and not _runner_owned_cycle(db, existing[1], account_id, actor_id):
+                raise RunnerScopeDenied("The QA runner does not own the accepted request.")
             if existing[0] != request_digest:
                 raise ValueError(
                     "Idempotency key already identifies different report content."
@@ -1112,10 +1396,17 @@ def submit_new_cycle(
                 )
                 db.commit()
                 raise
-            if target_cycle_id is not None and (
-                not correction or correction.validation_cycle_id != target_cycle_id
-            ):
-                raise ValueError("The specified cycle must be open for correction.")
+            if target_cycle_id is not None:
+                # A targeted runner revision may create an IT-87 successor
+                # after a passing cycle closes, but it must not redirect an
+                # open correction to another cycle. Human correction behavior
+                # remains unchanged. _revision_cycle has already checked the
+                # original allowance, subject address and active attempts.
+                if correction:
+                    if correction.validation_cycle_id != target_cycle_id:
+                        raise ValueError("The specified cycle must be open for correction.")
+                elif not (qa_runner and target["target_state"] == "passed-and-closed"):
+                    raise ValueError("The specified cycle must be open for correction.")
             if correction:
                 cycle_id = correction.validation_cycle_id
         else:
@@ -1161,10 +1452,14 @@ def submit_new_cycle(
 
             subject_hash = _subject_hash(content, ADDRESS_VERSION)
 
-        repo = Repository(db, cycle_id)
+        repo = Repository(db, cycle_id, submission_attribution=attribution)
         # A clarification can start a successor after a pass. Keep the original
         # appraisal identity even if the corrected upload was renamed.
         report_id = correction.report_id if correction else package_name
+        if runner_target is not None and correction is None:
+            # Keep the closed appraisal's identity even when the runner
+            # submits the next covered revision under a new filename.
+            report_id = json.loads(runner_target["document"])["report_id"]
         if clarifies_request_key is not None:
             if correction and correction.report_id != pending["report_id"]:
                 raise ValueError("Address clarification cannot change appraisal identity.")
@@ -1236,6 +1531,10 @@ def submit_new_cycle(
             "INSERT INTO cv_requests VALUES(?,?,?,?)",
             (account_id, request_key, request_digest, cycle_id),
         )
+        if qa_runner:
+            # New acceptance and its audit commit together; a retry of an
+            # existing request does not create a duplicate acceptance event.
+            _audit_runner_operation(db, "qa_runner_submission_accepted", account_id, actor_id)
 
     # Acceptance and the running attempt are durable before execution starts.
     failure_reason = "Validation coverage could not be loaded."

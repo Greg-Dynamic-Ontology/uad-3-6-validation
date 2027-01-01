@@ -535,6 +535,104 @@ async def protect_validation_with_workos_session(
     return await call_next(request)
 
 
+def _qa_runner_cycle_operation(method: str, path: str) -> bool:
+    """Only these routes have the runner's durable, operation-scoped grants."""
+    parts = path.split("/")
+    if method == "POST":
+        return path == "/validation-cycles" or (
+            len(parts) == 4 and parts[:2] == ["", "validation-cycles"]
+            and bool(parts[2]) and parts[3] == "resubmit"
+        )
+    if method == "GET":
+        return (
+            len(parts) == 3 and parts[:2] == ["", "validation-cycles"]
+            and bool(parts[2])
+        ) or (
+            len(parts) == 4 and parts[:3] == ["", "validation-cycles", "by-request-key"]
+            and bool(parts[3])
+        )
+    return False
+
+
+def _independent_human_session(request: Request, token: str) -> bool:
+    """Preserve existing human requests with an unrelated diagnostic header.
+
+    A registered service credential, including a revoked grant, may never
+    borrow a human session. The lookup is read-only and is not authorization
+    to perform any operation. Human endpoints still enforce their own policy.
+    """
+    from contextlib import closing
+    from hashlib import sha256
+
+    identity = customer_validation_entry._verified_identity(request)
+    if not identity or not identity.get("id"):
+        return False
+
+    path = CustomerValidationStore().path
+    if not path.exists():
+        return True  # No customer store, hence no registered service grant.
+
+    digest = sha256(token.encode("ascii")).hexdigest()
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+        db.execute("BEGIN")
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='qa_service_grants'"
+        ).fetchone():
+            return True
+        return db.execute(
+            """SELECT 1 FROM qa_service_grants
+               WHERE service_identity=? AND token_sha256=? LIMIT 1""",
+            ("UAD_DEPLOYMENT_TEST_RUNNER", digest),
+        ).fetchone() is None
+
+
+@app.middleware("http")
+async def restrict_service_operations(request: Request, call_next):
+    """Reject unscoped service calls before dispatch or data access.
+
+    The allowed cycle endpoints check the deployment, bearer digest,
+    account, active grant, operation and ownership as applicable. Nothing
+    outside this list can acquire authority merely by supplying a bearer.
+    """
+    from starlette.concurrency import run_in_threadpool
+
+    authorization = request.headers.getlist("authorization")
+    if not authorization or _qa_runner_cycle_operation(
+        request.method, get_route_path(request.scope)
+    ):
+        return await call_next(request)
+
+    headers = {"Cache-Control": "private, no-store", "Vary": "Cookie, Authorization"}
+    scheme, separator, token = authorization[0].partition(" ")
+    if (
+        len(authorization) != 1 or scheme.lower() != "bearer"
+        or not separator or not token or not all(33 <= ord(char) <= 126 for char in token)
+    ):
+        return JSONResponse(
+            status_code=401, content={"detail": "Invalid service credential."},
+            headers=headers,
+        )
+
+    try:
+        independent_human = await run_in_threadpool(_independent_human_session, request, token)
+    except HTTPException:
+        # Authentication errors raised before routing must not escape middleware.
+        return JSONResponse(
+            status_code=403, content={"detail": "Service access denied."}, headers=headers,
+        )
+    except (sqlite3.Error, OSError):
+        return JSONResponse(
+            status_code=503, content={"detail": "Service authorization unavailable."},
+            headers=headers,
+        )
+
+    if independent_human:
+        return await call_next(request)
+    return JSONResponse(
+        status_code=403, content={"detail": "Service access denied."}, headers=headers,
+    )
+
+
 class AppraiserVerificationRetry(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     customer_account_id: str
